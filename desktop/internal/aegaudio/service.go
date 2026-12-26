@@ -29,8 +29,9 @@ type Source struct {
 type SourceResolver func(mediaID string) (Source, error)
 
 type Service struct {
-	dataDirectory string
-	resolveSource SourceResolver
+	dataDirectory     string
+	resolveSource     SourceResolver
+	chooseDestination func() (string, error)
 }
 
 type audioFormat struct {
@@ -39,18 +40,33 @@ type audioFormat struct {
 	delaySamples int64
 }
 
-func New(dataDirectory string, resolveSource SourceResolver) *Service {
-	return &Service{dataDirectory: dataDirectory, resolveSource: resolveSource}
+func New(dataDirectory string, resolveSource SourceResolver, chooseDestination func() (string, error)) *Service {
+	return &Service{dataDirectory: dataDirectory, resolveSource: resolveSource, chooseDestination: chooseDestination}
 }
 
-// SaveAudioClip exports the source provider's selected sample interval as PCM WAV.
-func (s *Service) SaveAudioClip(mediaID, destination string, startMS, endMS int64) error {
+// SaveAudioClip prompts for a destination and exports the selected interval as PCM WAV.
+func (s *Service) SaveAudioClip(mediaID string, startMS, endMS int64) error {
 	if s == nil || s.resolveSource == nil {
 		return errors.New("音频来源不可用")
 	}
 	if startMS < 0 || endMS < 0 {
 		return errors.New("音频剪辑时间范围无效")
 	}
+	if s.chooseDestination == nil {
+		return errors.New("音频剪辑保存对话框不可用")
+	}
+	destination, err := s.chooseDestination()
+	if err != nil || destination == "" {
+		return err
+	}
+	// Keep the exact path confirmed by the native dialog, including its overwrite check.
+	if !strings.EqualFold(filepath.Ext(destination), ".wav") {
+		return errors.New("音频剪辑必须保存为 .wav 文件")
+	}
+	return s.saveAudioClip(mediaID, destination, startMS, endMS)
+}
+
+func (s *Service) saveAudioClip(mediaID, destination string, startMS, endMS int64) error {
 	source, err := s.resolveSource(mediaID)
 	if err != nil {
 		return fmt.Errorf("读取音频来源失败：%w", err)
@@ -58,10 +74,6 @@ func (s *Service) SaveAudioClip(mediaID, destination string, startMS, endMS int6
 	if strings.TrimSpace(source.Path) == "" {
 		return errors.New("音频来源不可用")
 	}
-	if strings.TrimSpace(destination) == "" {
-		return errors.New("未指定音频剪辑保存路径")
-	}
-	destination = withDefaultWavExtension(destination)
 	if err := refuseSourceOverwrite(source, destination); err != nil {
 		return err
 	}
@@ -574,14 +586,6 @@ func writeWAV(destination, pcmPath string, sampleRate int, startSample, endSampl
 		return fmt.Errorf("替换 WAV 文件失败：%w", err)
 	}
 	return nil
-}
-
-func withDefaultWavExtension(path string) string {
-	name := filepath.Base(path)
-	if strings.LastIndex(name, ".") > 0 {
-		return path
-	}
-	return path + ".wav"
 }
 
 func refuseSourceOverwrite(source Source, destination string) error {

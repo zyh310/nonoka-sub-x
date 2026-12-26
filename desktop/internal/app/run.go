@@ -135,6 +135,8 @@ func Run(assets fs.FS) error {
 			return aegaudio.Source{}, err
 		}
 		return aegaudio.Source{Path: path, ProtectedPaths: protectedPaths}, nil
+	}, func() (string, error) {
+		return library.ChooseAudioClipDestination(libraryService)
 	})
 	aegSubtitleService := aegsubtitles.NewService()
 	aegsubtitles.SetResourceLoader(aegSubtitleService, ensureAeg)

@@ -2,6 +2,7 @@ package aegaudio
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,14 +21,14 @@ func TestSaveAudioClipWritesContinuousWAVWithNativeSampleRangeAndClampsAtEOF(t *
 	const sourceFrames = sampleRate * 2
 	writeSyntheticStereoWAV(t, source, sampleRate, sourceFrames)
 
-	service := New(root, func(mediaID string) (Source, error) {
+	service := newAudioClipTestService(root, func(mediaID string) (Source, error) {
 		if mediaID != "synthetic-source" {
 			return Source{}, fmt.Errorf("unknown media id %q", mediaID)
 		}
 		return Source{Path: source, ProtectedPaths: []string{source}}, nil
 	})
 
-	if err := service.SaveAudioClip("synthetic-source", filepath.Join(root, "range"), 13, 1500); err != nil {
+	if err := saveTestAudioClip(t, service, "synthetic-source", filepath.Join(root, "range.wav"), 13, 1500); err != nil {
 		t.Fatal(err)
 	}
 	rangeWAV := readPCM16WAV(t, filepath.Join(root, "range.wav"))
@@ -46,7 +47,7 @@ func TestSaveAudioClipWritesContinuousWAVWithNativeSampleRangeAndClampsAtEOF(t *
 	assertSyntheticSample(t, rangeWAV.samples[gapSample-start], gapSample)
 	assertSyntheticSample(t, rangeWAV.samples[len(rangeWAV.samples)-1], end-1)
 
-	if err := service.SaveAudioClip("synthetic-source", filepath.Join(root, "past-eof.wav"), 1900, 3000); err != nil {
+	if err := saveTestAudioClip(t, service, "synthetic-source", filepath.Join(root, "past-eof.wav"), 1900, 3000); err != nil {
 		t.Fatal(err)
 	}
 	boundaryWAV := readPCM16WAV(t, filepath.Join(root, "past-eof.wav"))
@@ -56,7 +57,7 @@ func TestSaveAudioClipWritesContinuousWAVWithNativeSampleRangeAndClampsAtEOF(t *
 	}
 	assertSyntheticSample(t, boundaryWAV.samples[0], physicalStart)
 	assertSyntheticSample(t, boundaryWAV.samples[len(boundaryWAV.samples)-1], sourceFrames-1)
-	if err := service.SaveAudioClip("synthetic-source", filepath.Join(root, "empty.wav"), 0, 0); err != nil {
+	if err := saveTestAudioClip(t, service, "synthetic-source", filepath.Join(root, "empty.wav"), 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if emptyWAV := readPCM16WAV(t, filepath.Join(root, "empty.wav")); len(emptyWAV.samples) != 0 {
@@ -67,7 +68,7 @@ func TestSaveAudioClipWritesContinuousWAVWithNativeSampleRangeAndClampsAtEOF(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.SaveAudioClip("synthetic-source", source, 0, 10); err == nil {
+	if err := saveTestAudioClip(t, service, "synthetic-source", source, 0, 10); err == nil {
 		t.Fatal("saving over the active media source should fail")
 	}
 	after, err := os.ReadFile(source)
@@ -84,11 +85,11 @@ func TestSaveAudioClipUsesLookaheadForLowRateInterpolation(t *testing.T) {
 	testsupport.UseMediaTools(t, root)
 	source := filepath.Join(root, "low-rate.wav")
 	writeSyntheticStereoWAV(t, source, 22050, 22050*2)
-	service := New(root, func(string) (Source, error) {
+	service := newAudioClipTestService(root, func(string) (Source, error) {
 		return Source{Path: source, ProtectedPaths: []string{source}}, nil
 	})
 
-	if err := service.SaveAudioClip("synthetic-source", filepath.Join(root, "low-rate-range"), 0, 100); err != nil {
+	if err := saveTestAudioClip(t, service, "synthetic-source", filepath.Join(root, "low-rate-range.wav"), 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	clip := readPCM16WAV(t, filepath.Join(root, "low-rate-range.wav"))
@@ -113,7 +114,7 @@ func TestSaveAudioClipAlignsDelayedAudioToFirstVideoTrack(t *testing.T) {
 		t.Fatalf("generate delayed synthetic source: %v: %s", err, output)
 	}
 
-	service := New(root, func(string) (Source, error) {
+	service := newAudioClipTestService(root, func(string) (Source, error) {
 		return Source{Path: source, ProtectedPaths: []string{source}}, nil
 	})
 	format, err := service.probeAudioFormat(source)
@@ -123,7 +124,7 @@ func TestSaveAudioClipAlignsDelayedAudioToFirstVideoTrack(t *testing.T) {
 	if format.delaySamples != 25137 {
 		t.Fatalf("audio delay = %d samples, want 25137", format.delaySamples)
 	}
-	if err := service.SaveAudioClip("synthetic-source", filepath.Join(root, "delayed-range"), 560, 580); err != nil {
+	if err := saveTestAudioClip(t, service, "synthetic-source", filepath.Join(root, "delayed-range.wav"), 560, 580); err != nil {
 		t.Fatal(err)
 	}
 	clip := readPCM16WAV(t, filepath.Join(root, "delayed-range.wav"))
@@ -163,7 +164,7 @@ func TestSaveAudioClipIgnoresAttachedPictureWhenAligningPureAudio(t *testing.T) 
 		t.Fatalf("generate audio with attached cover: %v: %s", err, output)
 	}
 
-	service := New(root, func(string) (Source, error) {
+	service := newAudioClipTestService(root, func(string) (Source, error) {
 		return Source{Path: source, ProtectedPaths: []string{source}}, nil
 	})
 	format, err := service.probeAudioFormat(source)
@@ -173,7 +174,7 @@ func TestSaveAudioClipIgnoresAttachedPictureWhenAligningPureAudio(t *testing.T) 
 	if format.delaySamples != 0 {
 		t.Fatalf("pure-audio cover was treated as a timed video track: delay = %d samples", format.delaySamples)
 	}
-	if err := service.SaveAudioClip("synthetic-source", filepath.Join(root, "audio-range"), 0, 100); err != nil {
+	if err := saveTestAudioClip(t, service, "synthetic-source", filepath.Join(root, "audio-range.wav"), 0, 100); err != nil {
 		t.Fatal(err)
 	}
 	clip := readPCM16WAV(t, filepath.Join(root, "audio-range.wav"))
@@ -199,10 +200,10 @@ func TestSaveAudioClipProtectsOriginalWhenCacheIsDecoded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := New(root, func(string) (Source, error) {
+	service := newAudioClipTestService(root, func(string) (Source, error) {
 		return Source{Path: cache, ProtectedPaths: []string{cache, original}}, nil
 	})
-	if err := service.SaveAudioClip("synthetic-source", original, 0, 10); err == nil {
+	if err := saveTestAudioClip(t, service, "synthetic-source", original, 0, 10); err == nil {
 		t.Fatal("saving over the original media path should fail even when a cache path is decoded")
 	} else if !strings.Contains(err.Error(), "不能将音频剪辑覆盖当前媒体") {
 		t.Fatalf("saving over the original media returned the wrong error: %v", err)
@@ -254,6 +255,17 @@ func TestNormalizeAudioMatchesNativeLowRateSampleDoubling(t *testing.T) {
 			t.Fatalf("normalized sample %d = %d, want %d", index, got[index], want[index])
 		}
 	}
+}
+
+// The native dialog is the only source of a destination for the public service.
+func newAudioClipTestService(root string, resolve SourceResolver) *Service {
+	return New(root, resolve, nil)
+}
+
+func saveTestAudioClip(t *testing.T, service *Service, mediaID, destination string, startMS, endMS int64) error {
+	t.Helper()
+	service.chooseDestination = func() (string, error) { return destination, nil }
+	return service.SaveAudioClip(mediaID, startMS, endMS)
 }
 
 type decodedWAV struct {
@@ -341,5 +353,69 @@ func assertSyntheticSample(t *testing.T, got int16, sourceFrame int64) {
 	want := int16(2000 + sourceFrame%1000)
 	if got != want {
 		t.Fatalf("sample at source frame %d = %d, want %d", sourceFrame, got, want)
+	}
+}
+
+func TestSaveAudioClipUsesOnlyTheConfirmedDestination(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source.wav")
+	writeSyntheticStereoWAV(t, source, 44100, 44100)
+	testsupport.UseMediaTools(t, root)
+	destination := filepath.Join(root, "confirmed.WAV")
+	if err := os.WriteFile(destination, []byte("previous contents"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service := New(root, func(string) (Source, error) {
+		return Source{Path: source, ProtectedPaths: []string{source}}, nil
+	}, func() (string, error) {
+		// The dialog returns this path only after the user confirms replacement.
+		return destination, nil
+	})
+	if err := service.SaveAudioClip("source", 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	if clip := readPCM16WAV(t, destination); len(clip.samples) != 441 {
+		t.Fatalf("confirmed WAV contains %d samples, want 441", len(clip.samples))
+	}
+}
+
+func TestSaveAudioClipDismissalAndDialogFailureDoNotWrite(t *testing.T) {
+	root := t.TempDir()
+	existing := filepath.Join(root, "existing.wav")
+	if err := os.WriteFile(existing, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dialogFailure := errors.New("dialog failed")
+	for _, tc := range []struct {
+		name      string
+		path      string
+		err       error
+		wantError bool
+	}{
+		{name: "cancel or decline overwrite"},
+		{name: "dialog failure", err: dialogFailure, wantError: true},
+		{name: "unexpected extension", path: filepath.Join(root, "other.txt"), wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := New(root, func(string) (Source, error) {
+				t.Fatal("source resolved after an unconfirmed destination")
+				return Source{}, nil
+			}, func() (string, error) { return tc.path, tc.err })
+			err := service.SaveAudioClip("source", 0, 10)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("SaveAudioClip error = %v, want error %v", err, tc.wantError)
+			}
+			if tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("dialog error = %v, want %v", err, tc.err)
+			}
+			data, err := os.ReadFile(existing)
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("existing file changed: %q, %v", data, err)
+			}
+			entries, err := os.ReadDir(root)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("unexpected output files: %v, %v", entries, err)
+			}
+		})
 	}
 }

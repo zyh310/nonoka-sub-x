@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { mediaLibrary, type AudioSpectrumResult, type AudioWaveformResult } from "../../bridge/library.ts";
-import { chooseAegAudioClipDestination, saveAegAudioClip } from "../../bridge/aegAudio.ts";
+import { saveAegAudioClip } from "../../bridge/aegAudio.ts";
 import { aegAudioVisiblePlayhead, aegAudioVisualStateAt, buildAegAudioRenderPlan } from "../lib/aegAudioLayers.ts";
 import {
   aegVerticalGain,
@@ -395,7 +395,6 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
 
   useEffect(() => registerAegAudioClipCommand({
     getSelection: () => ({ ...audioClipSelectionRef.current, audioReady: audioTimingAvailableRef.current }),
-    chooseDestination: chooseAegAudioClipDestination,
     saveAudioClip: saveAegAudioClip,
     reportFailure: error => {
       const detail = error instanceof Error ? error.message : String(error);

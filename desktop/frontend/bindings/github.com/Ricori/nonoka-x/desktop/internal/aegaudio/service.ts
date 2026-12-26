@@ -6,8 +6,8 @@
 import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
 /**
- * SaveAudioClip exports the source provider's selected sample interval as PCM WAV.
+ * SaveAudioClip prompts for a destination and exports the selected interval as PCM WAV.
  */
-export function SaveAudioClip(mediaID: string, destination: string, startMS: number, endMS: number): $CancellablePromise<void> {
-    return $Call.ByID(340533853, mediaID, destination, startMS, endMS);
+export function SaveAudioClip(mediaID: string, startMS: number, endMS: number): $CancellablePromise<void> {
+    return $Call.ByID(340533853, mediaID, startMS, endMS);
 }

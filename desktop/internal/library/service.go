@@ -342,6 +342,22 @@ func (s *Service) exportDialogWindow() (*application.App, *application.WebviewWi
 	return s.app, s.home
 }
 
+// ChooseAudioClipDestination uses the active editor's native save dialog.
+func ChooseAudioClipDestination(s *Service) (string, error) {
+	app, window := s.dialogWindow()
+	if app == nil || window == nil {
+		return "", errors.New("application window is not ready")
+	}
+	output, err := app.Dialog.SaveFileWithOptions(&application.SaveFileDialogOptions{
+		Title: "保存音频剪辑", Window: window,
+		Filters: []application.FileFilter{{DisplayName: "WAV 音频", Pattern: "*.wav"}},
+	}).PromptForSingleSelection()
+	if dialogCancelled(err) {
+		return "", nil
+	}
+	return output, err
+}
+
 // dialogCancelled reports whether a native file dialog closed because the user
 // dismissed it. Windows surfaces that as an error ("cancelled by user") while
 // the other platforms just return an empty selection, so callers treat both as

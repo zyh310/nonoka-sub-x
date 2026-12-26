@@ -18,8 +18,7 @@ interface AegAudioClipRange {
 
 interface AegAudioClipDependencies {
   getSelection(): AegAudioClipSelection;
-  chooseDestination(): Promise<string>;
-  saveAudioClip(mediaID: string, destination: string, startMS: number, endMS: number): Promise<void>;
+  saveAudioClip(mediaID: string, startMS: number, endMS: number): Promise<void>;
   reportFailure(error: unknown): void;
 }
 
@@ -45,14 +44,7 @@ export function registerAegAudioClipCommand(dependencies: AegAudioClipDependenci
       const range = selectedAudioClipRange(dependencies.getSelection());
       if (!range) return;
       try {
-        const chosenPath = await dependencies.chooseDestination();
-        if (!chosenPath) return;
-        await dependencies.saveAudioClip(
-          range.mediaID,
-          chosenPath,
-          range.startMS,
-          range.endMS,
-        );
+        await dependencies.saveAudioClip(range.mediaID, range.startMS, range.endMS);
       } catch (error) {
         dependencies.reportFailure(error);
       }
