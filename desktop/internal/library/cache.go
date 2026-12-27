@@ -339,6 +339,7 @@ func removeQuarantinedFiles(files []quarantinedFile) error {
 }
 
 func (s *Service) invalidateMediaDerivedCachesLocked(id string) {
+	s.audioCacheEpoch++
 	prefix := id + "|"
 	for key := range s.audioPCM {
 		if strings.HasPrefix(key, prefix) {

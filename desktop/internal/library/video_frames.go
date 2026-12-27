@@ -123,9 +123,9 @@ func (s *Service) VideoKeyframeFrameTimes(id string) ([]float64, error) {
 }
 
 type videoFrameTimings struct {
-	frameTimes           []float64 `json:"frameTimes"`
-	audioKeyframeMarkers []float64 `json:"audioKeyframeMarkers"`
-	keyframeFrameTimes   []float64 `json:"keyframeFrameTimes"`
+	frameTimes           []float64
+	audioKeyframeMarkers []float64
+	keyframeFrameTimes   []float64
 }
 
 func (timings videoFrameTimings) publicData() VideoFrameIndexData {

@@ -163,6 +163,7 @@ type Service struct {
 	tileMu sync.Mutex
 	// The Aeg editor shares decoded audio and indexed frame timings with NNK's
 	// media views, keyed to the imported source identity.
+	audioCacheEpoch     uint64
 	audioPCM            map[string]audioPCMRange
 	spectrumMagnitudes  map[string]AudioSpectrumResult
 	audioFormatProbe    func(source string) (audioStreamFormat, error)

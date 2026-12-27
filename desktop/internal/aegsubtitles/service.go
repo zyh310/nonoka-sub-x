@@ -74,9 +74,7 @@ func (s *Service) OpenRenderer(ass string) (string, error) {
 
 // SetTrack replaces a session's ASS track. CSRI has no in-place track update.
 func (s *Service) SetTrack(id, ass string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	renderer, ok := s.sessions[id]
+	renderer, ok := s.rendererSession(id)
 	if !ok {
 		return errors.New("字幕渲染会话已关闭")
 	}
@@ -85,14 +83,11 @@ func (s *Service) SetTrack(id, ass string) error {
 
 // RenderOverlay returns a transparent PNG data URL for the Aeg preview canvas.
 func (s *Service) RenderOverlay(id string, width, height int, seconds float64) (string, error) {
-	s.mu.Lock()
-	renderer, ok := s.sessions[id]
+	renderer, ok := s.rendererSession(id)
 	if !ok {
-		s.mu.Unlock()
 		return "", errors.New("字幕渲染会话已关闭")
 	}
 	pngBytes, err := renderer.RenderOverlayPNG(width, height, seconds)
-	s.mu.Unlock()
 	if err != nil {
 		return "", err
 	}
@@ -102,13 +97,18 @@ func (s *Service) RenderOverlay(id string, width, height int, seconds float64) (
 // CompositeBGRX burns subtitles into a top-first BGRX frame. The input frame
 // is copied so callers can retain it for other encoders or preview consumers.
 func (s *Service) CompositeBGRX(id string, width, height int, seconds float64, frame []byte) ([]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	renderer, ok := s.sessions[id]
+	renderer, ok := s.rendererSession(id)
 	if !ok {
 		return nil, errors.New("字幕渲染会话已关闭")
 	}
 	return renderer.CompositeBGRX(width, height, seconds, frame)
+}
+
+func (s *Service) rendererSession(id string) (subtitleRenderer, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	renderer, ok := s.sessions[id]
+	return renderer, ok
 }
 
 func (s *Service) CloseRenderer(id string) error {

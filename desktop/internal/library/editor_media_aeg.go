@@ -1,13 +1,11 @@
 package library
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/png"
 	"io"
 	"math"
 	"os"
@@ -16,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Ricori/nonoka-x/desktop/internal/managedtools"
 )
@@ -172,37 +171,30 @@ func (s *Service) exportAegVideoPieces(
 	if err != nil {
 		return ExportResult{}, err
 	}
-	info := ProbeExportSource(s, id)
-	if info.Width <= 0 || info.Height <= 0 {
-		return ExportResult{}, errors.New("video dimensions are unavailable")
+	probe, err := managedtools.Find(s.root, "ffprobe")
+	if err != nil {
+		return ExportResult{}, errors.New("ffprobe is required to export embedded subtitles")
+	}
+	video, err := probeAegExportInput(ctx, probe, videoSource)
+	if err != nil {
+		return ExportResult{}, err
 	}
 	samples, err := planAegFrameSamples(frameTimes, pieces)
 	if err != nil {
 		return ExportResult{}, err
 	}
-	framesDirectory := filepath.Join(work, "frames")
-	if err := os.MkdirAll(framesDirectory, 0o700); err != nil {
-		return ExportResult{}, err
-	}
-	manifest := filepath.Join(work, "frames.ffconcat")
-	if err := s.renderAegFrames(ctx, ffmpeg, work, videoSource, framesDirectory, manifest,
-		info.Width, info.Height, frameTimes, samples, pieces, composite, "exp_"+id); err != nil {
-		return ExportResult{}, err
-	}
 
-	hasAudio := false
-	if s.prober != nil {
-		if metadata, probeErr := s.prober.Probe(ctx, audioSource); probeErr == nil {
-			hasAudio = metadata.HasAudio
+	audio := video
+	if !samePath(videoSource, audioSource) {
+		audio, err = probeAegExportInput(ctx, probe, audioSource)
+		if err != nil {
+			return ExportResult{}, err
 		}
 	}
-	if !hasAudio {
-		if source, _, ok := s.probeExportSource(audioSource); ok {
-			hasAudio = source.HasAudio
+	if audio.hasAudio && len(pieces) > 1 {
+		if err := writeAegAudioGraph(work, pieces, audio.videoOffset); err != nil {
+			return ExportResult{}, err
 		}
-	}
-	if err := writeAegAudioGraph(work, pieces, hasAudio); err != nil {
-		return ExportResult{}, err
 	}
 
 	partial := output + ".part" + format.ext
@@ -215,13 +207,13 @@ func (s *Service) exportAegVideoPieces(
 			return ExportResult{}, errors.New("已取消")
 		}
 		_ = os.Remove(partial)
-		s.emitMediaProgress(MediaProgress{ID: jobID, Stage: "export", Phase: "encode", Total: duration, Encoder: encoder.label, Output: output})
-		args := buildAegEditorExportArgs(aegEditorExportJob{
-			manifest: "frames.ffconcat", audio: audioSource, pieces: pieces, hasAudio: hasAudio,
+		s.emitMediaProgress(MediaProgress{ID: jobID, Stage: "export", Phase: "render", Total: duration, Encoder: encoder.label, Output: output})
+		job := aegEditorExportJob{
+			audio: audioSource, pieces: pieces, hasAudio: audio.hasAudio, audioOffset: audio.videoOffset,
 			scaleH: scaleH, crf: crf, preset: preset, encoder: encoder, audioArgs: audioArgs,
 			container: format, output: partial, duration: duration,
-		})
-		runErr := s.runEditorExport(ctx, ffmpeg, work, args, duration, jobID, encoder.label)
+		}
+		runErr := s.runAegEditorExport(ctx, ffmpeg, work, videoSource, video, frameTimes, samples, composite, job, jobID)
 		if runErr == nil {
 			used = encoder
 			break
@@ -229,6 +221,10 @@ func (s *Service) exportAegVideoPieces(
 		_ = os.Remove(partial)
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return ExportResult{}, errors.New("已取消")
+		}
+		var frameErr aegExportFrameError
+		if errors.As(runErr, &frameErr) {
+			return ExportResult{}, fmt.Errorf("export video: %w", frameErr)
 		}
 		message := runErr.Error()
 		if format.name == "mp4" && abr == "copy" && strings.Contains(message, "not currently supported in container") {
@@ -293,39 +289,165 @@ func planAegFrameSamples(frameTimes []float64, pieces []Range) ([]aegFrameSample
 	return samples, nil
 }
 
-func (s *Service) renderAegFrames(
+type aegExportInput struct {
+	width, height int
+	videoOffset   float64
+	hasAudio      bool
+}
+
+// FFmpeg auto-rotates the decoder output, but ffprobe reports coded dimensions.
+// The audio seek origin is the container start, whereas the Aeg frame index
+// and ASS start at the first video presentation time (including MP4 edits).
+func probeAegExportInput(ctx context.Context, ffprobe, path string) (aegExportInput, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	command := exec.CommandContext(probeCtx, ffprobe, "-v", "error", "-show_entries",
+		"format=start_time:stream=codec_type,width,height,start_time:stream_side_data=rotation", "-of", "json", path)
+	configureMediaCommand(command)
+	output, err := command.Output()
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return aegExportInput{}, errors.New("已取消")
+	}
+	if err != nil {
+		if probeCtx.Err() != nil {
+			err = probeCtx.Err()
+		}
+		return aegExportInput{}, fmt.Errorf("probe Aeg export input: %w", err)
+	}
+	var info struct {
+		Format struct {
+			Start string `json:"start_time"`
+		} `json:"format"`
+		Streams []struct {
+			Type     string `json:"codec_type"`
+			Width    int    `json:"width"`
+			Height   int    `json:"height"`
+			Start    string `json:"start_time"`
+			SideData []struct {
+				Rotation float64 `json:"rotation"`
+			} `json:"side_data_list"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(output, &info); err != nil {
+		return aegExportInput{}, fmt.Errorf("decode Aeg export input: %w", err)
+	}
+	var result aegExportInput
+	for _, stream := range info.Streams {
+		if stream.Type == "audio" {
+			result.hasAudio = true
+		}
+		if stream.Type != "video" || result.width != 0 {
+			continue
+		}
+		result.width, result.height = stream.Width, stream.Height
+		if videoStart, ok := parseAegExportTime(stream.Start); ok {
+			formatStart, _ := parseAegExportTime(info.Format.Start)
+			result.videoOffset = max(0, videoStart-formatStart)
+		}
+		for _, data := range stream.SideData {
+			if math.Abs(math.Abs(math.Remainder(data.Rotation, 180))-90) < 1 {
+				result.width, result.height = result.height, result.width
+				break
+			}
+		}
+	}
+	return result, nil
+}
+
+func parseAegExportTime(value string) (float64, bool) {
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil || !finite(parsed) {
+		return 0, false
+	}
+	return parsed, true
+}
+
+type aegFramePipeError struct{ error }
+type aegExportFrameError struct{ error }
+
+func (s *Service) runAegEditorExport(
 	ctx context.Context,
-	ffmpeg, work, source, framesDirectory, manifest string,
-	width, height int,
+	ffmpeg, work, source string,
+	video aegExportInput,
 	frameTimes []float64,
 	samples []aegFrameSample,
-	pieces []Range,
 	composite FrameCompositor,
+	job aegEditorExportJob,
 	jobID string,
 ) error {
-	frameBytes64 := int64(width) * int64(height) * 4
-	if width <= 0 || height <= 0 || frameBytes64 <= 0 || frameBytes64 > int64(int(^uint(0)>>1)) {
-		return errors.New("invalid video frame dimensions")
-	}
-	frameBytes := int(frameBytes64)
-	frameIndex := 0
-	framePath := func(index int) string { return filepath.Join(framesDirectory, fmt.Sprintf("frame-%08d.png", index)) }
-	manifestFile, err := os.Create(manifest)
+	encodeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	command := exec.CommandContext(encodeCtx, ffmpeg, buildAegEditorExportArgs(job, video, samples[len(samples)-1])...)
+	command.Dir = work
+	configureMediaCommand(command)
+	stdin, err := command.StdinPipe()
 	if err != nil {
 		return err
 	}
-	defer manifestFile.Close()
-	output := bufio.NewWriterSize(manifestFile, 64<<10)
-	if _, err := output.WriteString("ffconcat version 1.0\n"); err != nil {
+	defer stdin.Close()
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	if err := command.Start(); err != nil {
 		return err
+	}
+
+	renderErr := s.renderAegFrames(ctx, ffmpeg, source, video.width, video.height,
+		frameTimes, samples, composite, stdin, job.duration, jobID)
+	var writeErr aegFramePipeError
+	if renderErr != nil && !errors.As(renderErr, &writeErr) {
+		cancel()
+	}
+	_ = stdin.Close()
+	if renderErr == nil {
+		s.emitMediaProgress(MediaProgress{ID: jobID, Stage: "export", Phase: "encode",
+			Done: job.duration, Total: job.duration, Encoder: job.encoder.label})
+	}
+	encodeErr := command.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if renderErr != nil && !errors.As(renderErr, &writeErr) {
+		return aegExportFrameError{renderErr}
+	}
+	if encodeErr != nil {
+		if message := strings.TrimSpace(stderr.String()); message != "" {
+			return errors.New(message)
+		}
+		return encodeErr
+	}
+	return renderErr
+}
+
+func (s *Service) renderAegFrames(
+	ctx context.Context,
+	ffmpeg, source string,
+	width, height int,
+	frameTimes []float64,
+	samples []aegFrameSample,
+	composite FrameCompositor,
+	output io.Writer,
+	totalDuration float64,
+	jobID string,
+) error {
+	frameBytes := int64(width) * int64(height) * 4
+	if width <= 0 || height <= 0 || frameBytes <= 0 || frameBytes > 256<<20 {
+		return errors.New("invalid video frame dimensions")
+	}
+	if err := writeAegFrameStreamHeader(output, width, height); err != nil {
+		return aegFramePipeError{err}
 	}
 
 	decodeCtx, decodeCancel := context.WithCancel(ctx)
 	defer decodeCancel()
-	command := exec.CommandContext(decodeCtx, ffmpeg,
-		"-v", "error", "-i", source,
-		"-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "bgr0", "-f", "rawvideo", "pipe:1",
-	)
+	expectedFrames := len(frameTimes)
+	decodeArgs := []string{"-v", "error", "-nostdin", "-i", source, "-map", "0:v:0",
+		"-fps_mode", "passthrough", "-pix_fmt", "bgr0", "-f", "rawvideo"}
+	// When the last kept piece ends early, never decode the unused tail.
+	if lastFrame := samples[len(samples)-1].frameIndex + 1; lastFrame < expectedFrames {
+		expectedFrames = lastFrame
+		decodeArgs = append(decodeArgs, "-frames:v", strconv.Itoa(expectedFrames))
+	}
+	command := exec.CommandContext(decodeCtx, ffmpeg, append(decodeArgs, "pipe:1")...)
 	configureMediaCommand(command)
 	stdout, err := command.StdoutPipe()
 	if err != nil {
@@ -344,134 +466,99 @@ func (s *Service) renderAegFrames(
 			_ = command.Wait()
 		}
 	}()
-	frame := make([]byte, frameBytes)
-	sampleIndex, rendered := 0, 0
-	lastOutputPath := ""
-	totalDuration := piecesDuration(pieces)
+
+	frame := make([]byte, int(frameBytes))
+	frameIndex, sampleIndex := 0, 0
+	lastProgress := time.Time{}
 	for {
 		_, readErr := io.ReadFull(stdout, frame)
 		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return errors.New("已取消")
-			}
 			return fmt.Errorf("decode source video frame: %w", readErr)
 		}
-		if frameIndex >= len(frameTimes) {
+		if frameIndex >= expectedFrames {
 			return errors.New("decoded video frame count differs from the indexed source")
 		}
 		for sampleIndex < len(samples) && samples[sampleIndex].frameIndex == frameIndex {
 			if err := ctx.Err(); err != nil {
-				return errors.New("已取消")
+				return err
 			}
-			composited, renderErr := composite(width, height, samples[sampleIndex].seconds, frame)
-			if renderErr != nil {
-				return fmt.Errorf("VSFilterMod frame composition: %w", renderErr)
+			sample := samples[sampleIndex]
+			composited, err := composite(width, height, sample.seconds, frame)
+			if err != nil {
+				return fmt.Errorf("VSFilterMod frame composition: %w", err)
 			}
-			if len(composited) != frameBytes {
+			if len(composited) != len(frame) {
 				return errors.New("VSFilterMod returned an invalid video frame")
 			}
-			lastOutputPath = framePath(rendered)
-			if err := writeBGRXPNG(lastOutputPath, width, height, composited); err != nil {
-				return err
+			if err := writeAegFrameStreamSample(output, sample, composited); err != nil {
+				return aegFramePipeError{err}
 			}
-			if _, err := fmt.Fprintf(output, "file 'frames/%s'\nduration %s\n",
-				filepath.Base(lastOutputPath), formatConcatDuration(samples[sampleIndex].duration)); err != nil {
-				return err
-			}
-			rendered++
 			sampleIndex++
-			done := min(totalDuration, samples[sampleIndex-1].seconds+samples[sampleIndex-1].duration)
-			s.emitMediaProgress(MediaProgress{ID: jobID, Stage: "export", Phase: "render", Done: done, Total: totalDuration})
-		}
-		if sampleIndex < len(samples) && samples[sampleIndex].frameIndex < frameIndex {
-			return errors.New("video frame index is not in presentation order")
+			if sampleIndex == len(samples) || time.Since(lastProgress) >= 150*time.Millisecond {
+				done := min(totalDuration, sample.seconds+sample.duration)
+				s.emitMediaProgress(MediaProgress{ID: jobID, Stage: "export", Phase: "render", Done: done, Total: totalDuration})
+				lastProgress = time.Now()
+			}
 		}
 		frameIndex++
 	}
 	commandErr := command.Wait()
 	commandWaited = true
 	if commandErr != nil {
-		return fmt.Errorf("decode source video: %s", strings.TrimSpace(stderr.String()))
+		if message := strings.TrimSpace(stderr.String()); message != "" {
+			return fmt.Errorf("decode source video: %s", message)
+		}
+		return fmt.Errorf("decode source video: %w", commandErr)
 	}
-	if frameIndex != len(frameTimes) || sampleIndex != len(samples) || rendered == 0 {
+	if frameIndex != expectedFrames || sampleIndex != len(samples) {
 		return errors.New("decoded video frame count differs from the indexed source")
 	}
-	if lastOutputPath == "" {
-		return errors.New("video export range contains no decoded frames")
-	}
-	if _, err := fmt.Fprintf(output, "file 'frames/%s'\n", filepath.Base(lastOutputPath)); err != nil {
-		return err
-	}
-	if err := output.Flush(); err != nil {
-		return err
-	}
-	return manifestFile.Close()
-}
-
-func writeBGRXPNG(path string, width, height int, bgrx []byte) error {
-	frame := image.NewRGBA(image.Rect(0, 0, width, height))
-	for source, destination := 0, 0; source < len(bgrx); source, destination = source+4, destination+4 {
-		frame.Pix[destination] = bgrx[source+2]
-		frame.Pix[destination+1] = bgrx[source+1]
-		frame.Pix[destination+2] = bgrx[source]
-		frame.Pix[destination+3] = 0xff
-	}
-	file, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	if err := png.Encode(file, frame); err != nil {
-		_ = file.Close()
-		return err
-	}
-	return file.Close()
-}
-
-func formatConcatDuration(seconds float64) string {
-	return strconv.FormatFloat(seconds, 'f', 6, 64)
+	return nil
 }
 
 type aegEditorExportJob struct {
-	manifest  string
-	audio     string
-	pieces    []Range
-	hasAudio  bool
-	scaleH    int
-	crf       int
-	preset    string
-	encoder   exportEncoder
-	audioArgs []string
-	container exportContainer
-	output    string
-	duration  float64
+	audio       string
+	pieces      []Range
+	hasAudio    bool
+	audioOffset float64
+	scaleH      int
+	crf         int
+	preset      string
+	encoder     exportEncoder
+	audioArgs   []string
+	container   exportContainer
+	output      string
+	duration    float64
 }
 
-func writeAegAudioGraph(work string, pieces []Range, hasAudio bool) error {
-	if !hasAudio || len(pieces) == 1 {
-		return nil
-	}
+func writeAegAudioGraph(work string, pieces []Range, audioOffset float64) error {
 	var graph strings.Builder
 	inputs := strings.Builder{}
 	for index, piece := range pieces {
 		length := piece.T1 - piece.T0
 		fade := math.Min(joinFadeSeconds, length/4)
+		start := aegExportSeconds(piece.T0 + audioOffset)
+		end := aegExportSeconds(piece.T1 + audioOffset)
+		duration := aegExportSeconds(length)
+		// Keep the audio on the piece's clock. Resetting to STARTPTS would
+		// move the first audible sample earlier if audio starts after the cut.
 		fmt.Fprintf(&graph,
-			"[1:a]atrim=start=%s:end=%s,asetpts=PTS-STARTPTS,apad=whole_dur=%s,afade=t=in:d=%s,afade=t=out:st=%s:d=%s[a%d];",
-			formatFloat(piece.T0), formatFloat(piece.T1), formatFloat(length), formatFloat(fade), formatFloat(length-fade), formatFloat(fade), index)
+			"[1:a]atrim=start=%s:end=%s,asetpts=PTS-(%s)/TB,aresample=async=1:first_pts=0,apad=whole_dur=%s,atrim=duration=%s,asetpts=N/SR/TB,afade=t=in:d=%s,afade=t=out:st=%s:d=%s[a%d];",
+			start, end, start, duration, duration, formatFloat(fade), formatFloat(length-fade), formatFloat(fade), index)
 		fmt.Fprintf(&inputs, "[a%d]", index)
 	}
 	fmt.Fprintf(&graph, "%sconcat=n=%d:v=0:a=1[ac]", inputs.String(), len(pieces))
 	return os.WriteFile(filepath.Join(work, "audio_graph.txt"), []byte(graph.String()), 0o600)
 }
 
-func buildAegEditorExportArgs(job aegEditorExportJob) []string {
-	args := []string{"-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", job.manifest}
+func buildAegEditorExportArgs(job aegEditorExportJob, video aegExportInput, lastFrame aegFrameSample) []string {
+	args := []string{"-v", "error", "-nostdin", "-y", "-f", "matroska", "-i", "pipe:0"}
 	if job.audio != "" && job.hasAudio {
 		if len(job.pieces) == 1 {
-			args = append(args, "-ss", formatFloat(job.pieces[0].T0), "-t", formatFloat(job.pieces[0].T1-job.pieces[0].T0), "-i", job.audio)
+			args = append(args, "-ss", aegExportSeconds(job.pieces[0].T0+job.audioOffset), "-t", aegExportSeconds(job.pieces[0].T1-job.pieces[0].T0), "-i", job.audio)
 		} else {
 			args = append(args, "-i", job.audio, "-/filter_complex", "audio_graph.txt")
 		}
@@ -479,7 +566,7 @@ func buildAegEditorExportArgs(job aegEditorExportJob) []string {
 	if job.scaleH > 0 {
 		args = append(args, "-vf", fmt.Sprintf("scale=-2:%d,setsar=1", job.scaleH))
 	}
-	args = append(args, "-fps_mode", "vfr", "-map", "0:v:0")
+	args = append(args, "-fps_mode", "passthrough", "-enc_time_base:v", fmt.Sprintf("1:%d", aegFrameTimeBase), "-map", "0:v:0")
 	if job.audio != "" && job.hasAudio {
 		if len(job.pieces) > 1 {
 			args = append(args, "-map", "[ac]")
@@ -495,10 +582,23 @@ func buildAegEditorExportArgs(job aegEditorExportJob) []string {
 	if encoder.args == nil {
 		encoder = softwareExportEncoder
 	}
+	encoderArgs := encoder.args(job.crf, job.preset)
+	if !encoder.hardware && (job.scaleH%2 != 0 || (job.scaleH == 0 && (video.width%2 != 0 || video.height%2 != 0))) {
+		encoderArgs = softwareExportArgs(job.crf, job.preset, "yuv444p") // x264 requires even dimensions for 4:2:0.
+	}
 	args = append(args, "-sn", "-dn")
-	args = append(args, encoder.args(job.crf, job.preset)...)
+	args = append(args, encoderArgs...)
+	// Ordered packets keep DTS intervals on the presentation clock. Some
+	// hardware encoders drop input durations, so set the terminal packet's
+	// duration explicitly from the cut.
+	lastPTS, lastDuration := aegFrameSampleTicks(lastFrame)
+	args = append(args, "-bf", "0", "-bsf:v",
+		fmt.Sprintf("setts=duration='if(eq(PTS,%d),%d,DURATION)'", lastPTS, lastDuration))
 	args = append(args, job.audioArgs...)
-	args = append(args, "-t", formatConcatDuration(job.duration), "-f", job.container.muxer,
-		"-progress", "pipe:1", "-nostats", job.output)
+	args = append(args, "-t", aegExportSeconds(job.duration), "-f", job.container.muxer, job.output)
 	return args
+}
+
+func aegExportSeconds(seconds float64) string {
+	return strconv.FormatFloat(seconds, 'f', 6, 64)
 }

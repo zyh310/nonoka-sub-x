@@ -138,7 +138,7 @@ type windowsScreenCapture struct {
 	memoryDC uintptr
 	bitmap   uintptr
 	old      uintptr
-	bits     uintptr
+	bits     *byte
 	width    int
 	height   int
 }
@@ -284,10 +284,10 @@ func (r *windowsScreenPickerRun) messageLoop(driver *windowsScreenColorPickerDri
 	}
 }
 
-func onWindowsScreenMouseHook(code, message, data uintptr) uintptr {
+func onWindowsScreenMouseHook(code, message uintptr, data unsafe.Pointer) uintptr {
 	run := activeWindowsPicker.Load()
 	if run == nil {
-		result, _, _ := callNextHookEx.Call(0, code, message, data)
+		result, _, _ := callNextHookEx.Call(0, code, message, uintptr(data))
 		return result
 	}
 	if int32(code) < hcAction || run.finished {
@@ -295,7 +295,7 @@ func onWindowsScreenMouseHook(code, message, data uintptr) uintptr {
 	}
 	switch message {
 	case wmMouseMove:
-		info := (*lowLevelMouseInfo)(unsafe.Pointer(data))
+		info := (*lowLevelMouseInfo)(data)
 		if time.Since(run.lastSample) >= 30*time.Millisecond {
 			run.lastSample = time.Now()
 			if !run.sample("move", int(info.point.x), int(info.point.y)) {
@@ -308,7 +308,7 @@ func onWindowsScreenMouseHook(code, message, data uintptr) uintptr {
 	case wmLeftButtonUp:
 		if run.leftPressed {
 			run.leftPressed = false
-			info := (*lowLevelMouseInfo)(unsafe.Pointer(data))
+			info := (*lowLevelMouseInfo)(data)
 			run.sample("confirm", int(info.point.x), int(info.point.y))
 			return 1
 		}
@@ -316,14 +316,14 @@ func onWindowsScreenMouseHook(code, message, data uintptr) uintptr {
 	return run.callNext(run.mouseHook, code, message, data)
 }
 
-func onWindowsScreenKeyboardHook(code, message, data uintptr) uintptr {
+func onWindowsScreenKeyboardHook(code, message uintptr, data unsafe.Pointer) uintptr {
 	run := activeWindowsPicker.Load()
 	if run == nil {
-		result, _, _ := callNextHookEx.Call(0, code, message, data)
+		result, _, _ := callNextHookEx.Call(0, code, message, uintptr(data))
 		return result
 	}
 	if int32(code) >= hcAction && !run.finished && (message == wmKeyDown || message == wmSysKeyDown) {
-		info := (*lowLevelKeyboardInfo)(unsafe.Pointer(data))
+		info := (*lowLevelKeyboardInfo)(data)
 		if info.virtualKey == virtualKeyEsc {
 			run.finish(windowsPickerQueuedEvent{kind: "cancel"})
 			return 1
@@ -332,8 +332,8 @@ func onWindowsScreenKeyboardHook(code, message, data uintptr) uintptr {
 	return run.callNext(run.keyboardHook, code, message, data)
 }
 
-func (r *windowsScreenPickerRun) callNext(hook uintptr, code uintptr, message uintptr, data uintptr) uintptr {
-	result, _, _ := callNextHookEx.Call(hook, code, message, data)
+func (r *windowsScreenPickerRun) callNext(hook uintptr, code uintptr, message uintptr, data unsafe.Pointer) uintptr {
+	result, _, _ := callNextHookEx.Call(hook, code, message, uintptr(data))
 	return result
 }
 
@@ -391,10 +391,10 @@ func newWindowsScreenCapture(width, height int) (*windowsScreenCapture, error) {
 		size: uint32(unsafe.Sizeof(bitmapInfoHeader{})), width: int32(width), height: -int32(height),
 		planes: 1, bitCount: 32, compression: biRGB, imageSize: uint32(width * height * 4),
 	}}
-	var bits uintptr
+	var bits *byte
 	bitmap, _, bitmapErr := createDIBSection.Call(screen, uintptr(unsafe.Pointer(&info)), dibRGBColors, uintptr(unsafe.Pointer(&bits)), 0, 0)
 	runtime.KeepAlive(&info)
-	if bitmap == 0 || bits == 0 {
+	if bitmap == 0 || bits == nil {
 		if bitmap != 0 {
 			deleteObject.Call(bitmap)
 		}
@@ -419,7 +419,7 @@ func (c *windowsScreenCapture) read(x, y int) ([]byte, error) {
 		return nil, fmt.Errorf("capture desktop pixels: %w", err)
 	}
 	length := c.width * c.height * 4
-	bgrx := unsafe.Slice((*byte)(unsafe.Pointer(c.bits)), length)
+	bgrx := unsafe.Slice(c.bits, length)
 	return screenBGRXToRGBA(bgrx), nil
 }
 

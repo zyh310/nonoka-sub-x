@@ -22,7 +22,7 @@ import (
 	"github.com/Ricori/nonoka-x/desktop/internal/managedtools"
 )
 
-const videoFrameIndexSchema = 1
+const videoFrameIndexSchema = 2
 
 var errVideoFrameSourceChanged = errors.New("视频来源在读取过程中发生变化")
 
@@ -295,6 +295,11 @@ func scanVideoPacketTimestamps(ctx context.Context, probe, source string, report
 			flags, hasFlags := fields["flags"]
 			if err != nil || !finite(timestamp) || !hasFlags || flags == "" {
 				return errors.New("视频数据包时间或关键帧标志无效")
+			}
+			// MP4 edit lists may retain decoder preroll as discard packets
+			// even when the packet count matches the container's frame count.
+			if strings.Contains(flags, "D") {
+				return errors.New("视频索引包含不呈现的预卷数据包")
 			}
 			packets = append(packets, videoPacketTimestamp{time: timestamp, keyframe: strings.Contains(flags, "K")})
 			return nil

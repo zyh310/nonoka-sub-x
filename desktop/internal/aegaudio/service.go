@@ -450,25 +450,29 @@ func downmixToMono(source, destination string, frames int64, channels int) error
 	if err != nil {
 		return err
 	}
-	writer := bufio.NewWriterSize(output, 64*1024)
-	frame := make([]byte, channels*2)
-	for index := int64(0); index < frames; index++ {
-		if _, err := io.ReadFull(input, frame); err != nil {
+	frameBytes := channels * 2
+	blockFrames := (64 * 1024) / frameBytes
+	interleaved := make([]byte, blockFrames*frameBytes)
+	mono := make([]byte, blockFrames*2)
+	for remaining := frames; remaining > 0; {
+		count := int(min(remaining, int64(blockFrames)))
+		if _, err := io.ReadFull(input, interleaved[:count*frameBytes]); err != nil {
 			output.Close()
 			return err
 		}
-		var total int64
-		for channel := 0; channel < channels; channel++ {
-			total += int64(int16(binary.LittleEndian.Uint16(frame[channel*2:])))
+		for index := 0; index < count; index++ {
+			frame := interleaved[index*frameBytes:]
+			var total int64
+			for offset := 0; offset < frameBytes; offset += 2 {
+				total += int64(int16(binary.LittleEndian.Uint16(frame[offset:])))
+			}
+			binary.LittleEndian.PutUint16(mono[index*2:], uint16(total/int64(channels)))
 		}
-		if err := binary.Write(writer, binary.LittleEndian, int16(total/int64(channels))); err != nil {
+		if _, err := output.Write(mono[:count*2]); err != nil {
 			output.Close()
 			return err
 		}
-	}
-	if err := writer.Flush(); err != nil {
-		output.Close()
-		return err
+		remaining -= int64(count)
 	}
 	return output.Close()
 }

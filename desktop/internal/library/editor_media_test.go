@@ -2,7 +2,6 @@ package library
 
 import (
 	"context"
-	"image/png"
 	"math"
 	"os"
 	"path/filepath"
@@ -213,18 +212,22 @@ func TestPlanAegFrameSamplesUsesIndexedVFRTimesAcrossPieces(t *testing.T) {
 }
 
 func TestBuildAegEditorExportArgsUsesCompositedFramesAndJoinedAudio(t *testing.T) {
-	args := strings.Join(buildAegEditorExportArgs(aegEditorExportJob{
-		manifest: "frames.ffconcat", audio: "source.mkv",
+	job := aegEditorExportJob{
+		audio:  "source.mkv",
 		pieces: []Range{{T0: 10, T1: 12}, {T0: 15, T1: 17}}, hasAudio: true,
 		scaleH: 720, crf: 21, preset: "medium", encoder: softwareExportEncoder,
 		audioArgs: []string{"-c:a", "aac", "-b:a", "192k"}, container: exportContainers["mp4"],
 		output: "out.part.mp4", duration: 4,
-	}), " ")
+	}
+	video := aegExportInput{width: 1280, height: 720}
+	lastFrame := aegFrameSample{seconds: 3.97, duration: .03}
+	args := strings.Join(buildAegEditorExportArgs(job, video, lastFrame), " ")
 	for _, part := range []string{
-		"-f concat -safe 0 -i frames.ffconcat -i source.mkv -/filter_complex audio_graph.txt",
-		"-vf scale=-2:720,setsar=1 -fps_mode vfr -map 0:v:0 -map [ac]",
-		"-sn -dn -c:v libx264 -pix_fmt yuv420p -preset medium -crf 21 -c:a aac -b:a 192k",
-		"-t 4.000000 -f mp4 -progress pipe:1 -nostats out.part.mp4",
+		"-f matroska -i pipe:0 -i source.mkv -/filter_complex audio_graph.txt",
+		"-vf scale=-2:720,setsar=1 -fps_mode passthrough -enc_time_base:v 1:1000000 -map 0:v:0 -map [ac]",
+		"-sn -dn -c:v libx264 -pix_fmt yuv420p -preset medium -crf 21 -bf 0 -bsf:v setts=duration='if(eq(PTS,3970000),30000,DURATION)'",
+		"-c:a aac -b:a 192k",
+		"-t 4.000000 -f mp4 out.part.mp4",
 	} {
 		if !strings.Contains(args, part) {
 			t.Fatalf("Aeg export args missing %q:\n%s", part, args)
@@ -233,25 +236,13 @@ func TestBuildAegEditorExportArgsUsesCompositedFramesAndJoinedAudio(t *testing.T
 	if strings.Contains(args, "subtitles=") {
 		t.Fatalf("Aeg export must not use FFmpeg's subtitle filter: %s", args)
 	}
-}
-
-func TestWriteBGRXPNGPreservesCompositedPixelChannels(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "frame.png")
-	if err := writeBGRXPNG(path, 1, 1, []byte{3, 2, 1, 0}); err != nil {
-		t.Fatal(err)
+	if strings.Count(args, "-pix_fmt ") != 1 {
+		t.Fatalf("Aeg export must set one output pixel format: %s", args)
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	frame, err := png.Decode(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, g, b, a := frame.At(0, 0).RGBA()
-	if r != 1*257 || g != 2*257 || b != 3*257 || a != 65535 {
-		t.Fatalf("decoded RGBA16 = %d,%d,%d,%d; want 257,514,771,65535", r, g, b, a)
+	job.scaleH = 719
+	oddArgs := strings.Join(buildAegEditorExportArgs(job, video, lastFrame), " ")
+	if strings.Count(oddArgs, "-pix_fmt ") != 1 || !strings.Contains(oddArgs, "-pix_fmt yuv444p ") {
+		t.Fatalf("Aeg export at odd output height must use yuv444p: %s", oddArgs)
 	}
 }
 

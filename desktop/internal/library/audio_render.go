@@ -174,6 +174,7 @@ func (s *Service) AudioSpectrum(id string, start, duration float64, columns, fft
 	if !validSpectrumFFTSize(fftSize) {
 		return AudioSpectrumResult{}, errors.New("频谱 FFT 大小无效")
 	}
+	cacheRevision := s.audioCacheRevision()
 	entry, start, duration, err := s.normalizeAudioRange(id, start, duration, columns)
 	if err != nil {
 		return AudioSpectrumResult{}, err
@@ -185,13 +186,11 @@ func (s *Service) AudioSpectrum(id string, start, duration float64, columns, fft
 	sourceIdentity := audioSourceCacheIdentity(entry, source)
 	key := audioSpectrumCacheKey(id, sourceIdentity, start, duration, columns, fftSize)
 	s.cacheMu.Lock()
-	if s.audioCacheIdentityMatchesLocked(id, sourceIdentity) {
-		if cached, ok := s.spectrumMagnitudes[key]; ok {
-			s.cacheMu.Unlock()
-			return cached, nil
-		}
-	}
+	cached, hit := s.spectrumMagnitudes[key]
 	s.cacheMu.Unlock()
+	if hit {
+		return cached, nil
+	}
 
 	bins := fftSize / 2
 	values := make([]float32, columns*bins)
@@ -236,8 +235,12 @@ func (s *Service) AudioSpectrum(id string, start, duration float64, columns, fft
 		Start: start, Duration: duration, SampleRate: sampleRate,
 		Columns: columns, Bins: bins, Magnitudes: encodeFloat32LE(values),
 	}
-	s.cacheMu.Lock()
-	if s.audioCacheIdentityMatchesLocked(id, sourceIdentity) {
+	if s.audioCacheIdentityMatches(id, sourceIdentity) {
+		s.cacheMu.Lock()
+		defer s.cacheMu.Unlock()
+		if cacheRevision != s.audioCacheEpoch {
+			return result, nil
+		}
 		if s.spectrumMagnitudes == nil {
 			s.spectrumMagnitudes = make(map[string]AudioSpectrumResult)
 		}
@@ -249,7 +252,6 @@ func (s *Service) AudioSpectrum(id string, start, duration float64, columns, fft
 		}
 		s.spectrumMagnitudes[key] = result
 	}
-	s.cacheMu.Unlock()
 	return result, nil
 }
 
@@ -273,6 +275,10 @@ func (s *Service) renderPCM(id string, start, duration float64, columns int) (au
 }
 
 func (s *Service) renderPCMWithCache(id string, start, duration float64, columns int, useCache bool) (audioPCMRange, error) {
+	var cacheRevision uint64
+	if useCache {
+		cacheRevision = s.audioCacheRevision()
+	}
 	entry, start, duration, err := s.normalizeAudioRange(id, start, duration, columns)
 	if err != nil || duration > maxAudioRenderDuration {
 		return audioPCMRange{}, errors.New("音频渲染范围无效")
@@ -297,13 +303,11 @@ func (s *Service) renderPCMWithCache(id string, start, duration float64, columns
 		sourceIdentity = audioSourceCacheIdentity(entry, source)
 		key = audioPCMCacheKey(id, sourceIdentity, start, duration)
 		s.cacheMu.Lock()
-		if s.audioCacheIdentityMatchesLocked(id, sourceIdentity) {
-			if cached, ok := s.audioPCM[key]; ok {
-				s.cacheMu.Unlock()
-				return cached, nil
-			}
-		}
+		cached, hit := s.audioPCM[key]
 		s.cacheMu.Unlock()
+		if hit {
+			return cached, nil
+		}
 	}
 	stream, err := s.audioStreamFormat(source)
 	if err != nil {
@@ -328,21 +332,22 @@ func (s *Service) renderPCMWithCache(id string, start, duration float64, columns
 		pcm.samples = doubleS16Samples(pcm.samples)
 		pcm.sampleRate *= 2
 	}
-	if useCache {
+	if useCache && s.audioCacheIdentityMatches(id, sourceIdentity) {
 		s.cacheMu.Lock()
-		if s.audioCacheIdentityMatchesLocked(id, sourceIdentity) {
-			if s.audioPCM == nil {
-				s.audioPCM = make(map[string]audioPCMRange)
-			}
-			if len(s.audioPCM) >= 16 {
-				for oldKey := range s.audioPCM {
-					delete(s.audioPCM, oldKey)
-					break
-				}
-			}
-			s.audioPCM[key] = pcm
+		defer s.cacheMu.Unlock()
+		if cacheRevision != s.audioCacheEpoch {
+			return pcm, nil
 		}
-		s.cacheMu.Unlock()
+		if s.audioPCM == nil {
+			s.audioPCM = make(map[string]audioPCMRange)
+		}
+		if len(s.audioPCM) >= 16 {
+			for oldKey := range s.audioPCM {
+				delete(s.audioPCM, oldKey)
+				break
+			}
+		}
+		s.audioPCM[key] = pcm
 	}
 	return pcm, nil
 }
@@ -366,12 +371,20 @@ func audioSourceCacheIdentity(entry Entry, source string) string {
 	return fmt.Sprintf("%s|%s|%.3f", source, fingerprint, entry.Duration)
 }
 
-func (s *Service) audioCacheIdentityMatchesLocked(id, sourceIdentity string) bool {
+func (s *Service) audioCacheRevision() uint64 {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	return s.audioCacheEpoch
+}
+
+// Recheck the fingerprint without the cache lock. The revision check at
+// insertion covers a source relink between this recheck and the store.
+func (s *Service) audioCacheIdentityMatches(id, sourceIdentity string) bool {
 	entry, err := s.entryByID(id)
 	if err != nil {
 		return false
 	}
-	source := s.cachedPathLocked(id)
+	source := s.cachedPath(id)
 	if source == "" {
 		source = entry.SourcePath
 	}

@@ -21,8 +21,12 @@ type exportEncoder struct {
 var softwareExportEncoder = exportEncoder{
 	name: "software", label: "CPU · x264",
 	args: func(crf int, preset string) []string {
-		return []string{"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", preset, "-crf", strconv.Itoa(crf)}
+		return softwareExportArgs(crf, preset, "yuv420p")
 	},
+}
+
+func softwareExportArgs(crf int, preset, pixelFormat string) []string {
+	return []string{"-c:v", "libx264", "-pix_fmt", pixelFormat, "-preset", preset, "-crf", strconv.Itoa(crf)}
 }
 
 var hardwareExportEncoders = platformExportEncoders(runtime.GOOS, runtime.GOARCH)
