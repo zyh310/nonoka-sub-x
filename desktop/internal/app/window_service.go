@@ -2,12 +2,14 @@ package app
 
 import (
 	"errors"
+	"log"
 	"net/url"
 	"runtime"
 	"sync"
 	"time"
 
 	"github.com/Ricori/nonoka-x/desktop/internal/aegsubtitles"
+	"github.com/Ricori/nonoka-x/desktop/internal/automation"
 	"github.com/Ricori/nonoka-x/desktop/internal/library"
 	"github.com/Ricori/nonoka-x/desktop/internal/preferences"
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -58,11 +60,13 @@ type WindowService struct {
 	preferences            *preferences.Service
 	library                *library.Service
 	aegSubtitles           *aegsubtitles.Service
+	automation             *automation.Service
 	prepareAeg             func() error
 	aegSupported           func() bool
 	aegPreparedAt          time.Time
 	aegEntryVerified       bool
 	aegEntryVerifiedAt     time.Time
+	automationTrust        *automationTrustPrompt
 }
 
 func NewWindowService(preferencesService *preferences.Service, libraryService *library.Service, aegSubtitleService *aegsubtitles.Service) *WindowService {
@@ -206,6 +210,9 @@ func (s *WindowService) OpenEditor(id string) error {
 
 		options := editorWindowOptions(s.preferences, id, entry.Title)
 		options, deferredState := deferWindowStart(options)
+		if s.automation != nil {
+			_ = automation.SetEditorActive(s.automation, true)
+		}
 		editor = s.app.Window.NewWithOptions(options)
 		closed := make(chan struct{})
 		s.editorID = id
@@ -310,9 +317,17 @@ func (s *WindowService) CloseEditor() {
 		return
 	}
 	s.closing = true
+	if s.automationTrust != nil {
+		s.automationTrust.respond(false)
+	}
 	closed := s.editorClosed
 	flushWindowState := s.flushEditorWindowState
 	s.mu.Unlock()
+	if s.automation != nil {
+		if err := automation.SetEditorActive(s.automation, false); err != nil {
+			log.Printf("close editor Automation: %v", err)
+		}
+	}
 	s.StopScreenColorPicker("")
 	if flushWindowState != nil {
 		flushWindowState()

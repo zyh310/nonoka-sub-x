@@ -9,6 +9,7 @@ export interface DialogEvent {
     "controls": ({ [_ in string]?: any } | null)[] | null;
     "buttons": string[] | null;
     "defaultButtons": boolean;
+    "escapeButton": string;
     "options": { [_ in string]?: any } | null;
 }
 
@@ -54,6 +55,7 @@ export interface ProgressEvent {
 
 export interface RunMacroRequest {
     "runId": string;
+    "scriptId": string;
     "path": string;
     "macroName": string;
     "inputJson": string;
@@ -74,8 +76,7 @@ export interface RunResult {
 }
 
 /**
- * ScriptInfo is the identity of one exact script bundle. Editing any Lua file
- * beside the entry script produces a new ID and requires a fresh trust grant.
+ * ScriptInfo identifies the entry script and its staged Lua dependencies.
  */
 export interface ScriptInfo {
     "id": string;

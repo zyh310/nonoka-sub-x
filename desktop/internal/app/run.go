@@ -111,11 +111,15 @@ func Run(assets fs.FS) error {
 		automationDirectory = filepath.Join(resourceRoot, "automation")
 	}
 	var applicationInstance *application.App
+	var windowService *WindowService
 	automationService, err := automation.NewService(automation.Config{
 		DataDirectory:       dataDirectory,
 		RuntimeDirectory:    automationRuntimeDirectory,
 		EnsureResources:     ensureAeg,
 		AutomationDirectory: automationDirectory,
+		ConfirmTrust: func(ctx context.Context, script automation.ScriptInfo) (bool, error) {
+			return windowService.confirmAutomationTrust(ctx, script.Path)
+		},
 		EventEmitter: func(name string, payload any) {
 			if applicationInstance != nil {
 				applicationInstance.Event.Emit(name, payload)
@@ -232,7 +236,9 @@ func Run(assets fs.FS) error {
 		diagnosticService.Start()
 		defer diagnosticService.Close()
 	}
-	windowService := NewWindowService(preferencesService, libraryService, aegSubtitleService)
+	windowService = NewWindowService(preferencesService, libraryService, aegSubtitleService)
+	windowService.automation = automationService
+	_ = automation.SetEditorActive(automationService, false)
 	if pack != nil {
 		windowService.prepareAeg = func() error { return pack.prepareEditor(aegSubtitleService) }
 	}

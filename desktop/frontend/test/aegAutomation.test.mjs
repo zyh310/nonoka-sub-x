@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Call } from "@wailsio/runtime";
 
 import {
   applyAutomationOutput, automationControlColumnCount, automationControlPlacement, automationInput,
@@ -13,6 +14,7 @@ import {
   exportAssDocument, importAssDocument, insertAssEventCopiesAtOrder, setAssEventKind, setAssEventOrder,
 } from "../src/subtitles/sharedDocument.ts";
 import { automationTextExtents, resetFontMetrics } from "../src/subtitles/metrics.ts";
+import { automationAPI, automationStore } from "../src/bridge/automation.ts";
 
 const fixture = `[Script Info]\nTitle: Keep this metadata\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, VendorStyle\nStyle: Main,Arial,48,keep-style\n\n[Aegisub Extradata]\nData: 9,keep-extradata\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, VendorFlag, Text\nDialogue: 2,0:00:01.00,0:00:02.00,Main,Actor,0010,0020,0030,,keep-one,first line\nComment: 3,0:00:02.00,0:00:03.00,Main,,0000,0000,0000,,keep-two,second line\n`;
 
@@ -20,6 +22,36 @@ const headerRows = input => input.lines.filter(row => row.class === "info" || ro
 const eventRows = input => input.lines.filter(row => row.class === "dialogue" || row.class === "comment");
 const eventRow = (lines, id) => lines.find(row => row._nnk_id === id);
 const tableIndex = (lines, id) => lines.findIndex(row => row._nnk_id === id) + 1;
+
+test("Automation manager applies only the authorization returned by the desktop", async t => {
+  const selected = {
+    id: "selected", path: "C:/Macros/Caption.lua", trusted: false, loaded: true,
+    macros: [{ name: "Caption" }],
+  };
+  const other = { ...selected, id: "other" };
+  const previous = automationStore.get().scripts;
+  t.after(() => automationStore.set({ scripts: previous }));
+  automationStore.set({ scripts: [selected, other] });
+  let answer = false;
+  const unavailable = new Error("Automation 授权确认窗口未能加载");
+  let failure;
+  t.mock.method(Call, "ByName", async (method, path, expectedID) => {
+    assert.match(method, /\.Service\.GrantTrust$/);
+    assert.equal(path, selected.path);
+    assert.equal(expectedID, selected.id);
+    if (failure) throw failure;
+    return { id: selected.id, path, trusted: answer };
+  });
+  await automationAPI.grantTrust(selected.path, selected.id);
+  assert.deepEqual(automationStore.get().scripts, [selected, other]);
+  failure = unavailable;
+  await assert.rejects(automationAPI.grantTrust(selected.path, selected.id), unavailable);
+  assert.deepEqual(automationStore.get().scripts, [selected, other]);
+  failure = undefined;
+  answer = true;
+  await automationAPI.grantTrust(selected.path, selected.id);
+  assert.deepEqual(automationStore.get().scripts, [{ ...selected, trusted: true }, other]);
+});
 
 test("Automation output parser rejects incomplete envelopes and non-record rows", () => {
   const valid = { lines: [{ class: "info", key: "Title", value: "Test" }], selection: [1], active: 1, undoPoint: "macro" };
@@ -238,6 +270,42 @@ test("Automation applies new official Style rows before the existing ASS Styles"
   assert.match(exported, /Style: Main-furigana,Arial,24,/);
   assert.deepEqual(result.selectedIDs, [eventID]);
   assert.equal(result.activeID, eventID);
+});
+
+test("Automation appends complete Styles and rejects incomplete Style results atomically", () => {
+  const document = importAssDocument(fixture);
+  const input = automationInput(document, { selectedEventIDs: new Set(), activeEventID: null });
+  const style = input.lines.find(row => row.class === "style");
+  const copy = { ...style, name: "Appended" };
+  delete copy._nnk_id;
+  const lines = [...input.lines];
+  lines.splice(lines.indexOf(style) + 1, 0, copy);
+  const output = { lines, selection: [], active: 0, undoPoint: "" };
+  const sourceRows = { segs: [], tracks: [], trackMeta: null };
+  const result = applyAutomationOutput(document, output, sourceRows);
+  assert.deepEqual(result.document.styles.map(item => item.fields.name), ["Main", "Appended"]);
+  const exported = exportAssDocument(result.document);
+  assert.match(exported, /Style: Main,Arial,48,keep-style\nStyle: Appended,Arial,48,keep-style/);
+  const before = exportAssDocument(document);
+  delete copy.fontname;
+  assert.throws(() => applyAutomationOutput(document, output, sourceRows), /自动化样式字段“fontname”缺失/);
+  assert.equal(exportAssDocument(document), before);
+});
+
+test("Automation inserts an Event into the Format active at its returned position", () => {
+  const document = importAssDocument(`[Events]\nFormat: Start, End, Style, VendorFirst, Text\nDialogue: 0:00:01.00,0:00:02.00,Main,first,original\nFormat: Start, End, Style, VendorLast, Text\nDialogue: 0:00:03.00,0:00:04.00,Main,last,second\n`);
+  const input = automationInput(document, { selectedEventIDs: new Set(), activeEventID: null });
+  const added = { ...input.lines[0], vendorfirst: "inserted", text: "new subtitle" };
+  delete added._nnk_id;
+  const result = applyAutomationOutput(document, {
+    lines: [added, ...input.lines], selection: [1], active: 1, undoPoint: "Insert subtitle",
+  }, { segs: [], tracks: [], trackMeta: null });
+  const event = result.document.events.find(row => row.id === result.orderedIDs[0]);
+  assert.deepEqual(event.format, ["Start", "End", "Style", "VendorFirst", "Text"]);
+  assert.equal(event.fields.vendorfirst, "inserted");
+  assert.deepEqual(result.selectedIDs, [event.id]);
+  assert.equal(result.activeID, event.id);
+  assert.match(exportAssDocument(result.document), /Main,inserted,new subtitle\nDialogue:.*Main,first,original/);
 });
 
 test("Automation output edits real Events, reorders and inserts lines while preserving unknown ASS data", () => {

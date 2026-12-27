@@ -1473,7 +1473,8 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     const sourceVersion = before.version;
     const macroInput = automationInput(sourceDocument, grid);
     try {
-      const result = await automationAPI.runMacro(script.path, macro.name, macroInput);
+      const result = await automationAPI.runMacro(script, macro.name, macroInput);
+      if (result.scriptId !== script.id) throw new Error("自动化脚本已重新加载，请重新选择宏");
       const latest = docStore.get();
       if (latest.version !== sourceVersion || latest.assDocument !== sourceDocument) {
         toast("自动化宏运行期间字幕文档已变化；未应用宏结果", false, null, 5000);

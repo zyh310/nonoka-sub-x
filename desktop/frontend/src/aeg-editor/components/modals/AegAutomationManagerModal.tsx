@@ -9,7 +9,7 @@ import {
   canRespondToAutomationDialog, reduceAutomationDialog, shouldClearAutomationDialogValues, visibleAutomationDialog,
 } from "../../../bridge/automationDialogLifecycle.ts";
 import { automationControlColumnCount, automationControlPlacement } from "../../aegAutomation.ts";
-import { askModal, modalStore, toast } from "../../store/uiStore.ts";
+import { modalStore, toast } from "../../store/uiStore.ts";
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -19,8 +19,11 @@ export function AegAutomationManagerModal() {
     scripts: state.scripts, directories: state.directories, pendingRuns: state.pendingRuns, progress: state.progress,
   }), shallowEqual);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const trustButton = useRef<HTMLButtonElement>(null);
+  const restoreTrustFocus = useRef(false);
   const [selectedPath, setSelectedPath] = useState("");
   const [busy, setBusy] = useState(false);
+  const [trustError, setTrustError] = useState<{ id: string; message: string } | null>(null);
   const selected = scripts.find(script => script.path === selectedPath) ?? scripts[0] ?? null;
   const running = [...pendingRuns].map(runID => progress[runID]).filter(Boolean);
 
@@ -31,6 +34,13 @@ export function AegAutomationManagerModal() {
     void automationAPI.refresh().catch(error => toast(`自动化列表载入失败：${errorText(error)}`));
     return () => { if (dialog.open) dialog.close(); };
   }, [open]);
+
+  useLayoutEffect(() => {
+    if (open && !busy && restoreTrustFocus.current) {
+      restoreTrustFocus.current = false;
+      trustButton.current?.focus();
+    }
+  }, [open, busy]);
 
   useEffect(() => {
     if (!selectedPath || scripts.some(script => script.path === selectedPath)) return;
@@ -64,12 +74,16 @@ export function AegAutomationManagerModal() {
   };
 
   const trustScript = async (script: AutomationScript) => {
-    const confirmed = await askModal({
-      title: "授予脚本完整权限？",
-      hint: `“${script.name}”将获得进程、文件和 FFI 权限。只有你明确选择信任时才会启用这些能力。`,
-      okLabel: "信任此脚本",
-    });
-    if (confirmed) void act(() => automationAPI.grantTrust(script.path), "授权脚本失败");
+    setBusy(true);
+    setTrustError(null);
+    try {
+      await automationAPI.grantTrust(script.path, script.id);
+    } catch (error) {
+      setTrustError({ id: script.id, message: `授权脚本失败：${errorText(error)}` });
+    } finally {
+      restoreTrustFocus.current = true;
+      setBusy(false);
+    }
   };
 
   const revokeTrust = (script: AutomationScript) => {
@@ -127,8 +141,9 @@ export function AegAutomationManagerModal() {
               </div>) : <small>此脚本没有注册宏</small>}
             </div>
             {selected.trusted
-              ? <button type="button" className="btn" disabled={busy} onClick={() => revokeTrust(selected)}>撤销完整权限</button>
-              : <button type="button" className="btn" disabled={busy} onClick={() => void trustScript(selected)}>授予完整权限…</button>}
+              ? <button type="button" className="btn" ref={trustButton} disabled={busy} onClick={() => revokeTrust(selected)}>撤销完整权限</button>
+              : <button type="button" className="btn" ref={trustButton} disabled={busy} onClick={() => void trustScript(selected)}>授予完整权限…</button>}
+            {trustError?.id === selected.id && <p className="aeg-automation-error" role="alert">{trustError.message}</p>}
             <small className="aeg-automation-sandbox-note">默认在受限沙箱中运行。只有信任脚本后，才开放进程、文件和 FFI 能力。</small>
           </> : <p className="aeg-style-list-empty">选择一个脚本以查看信息。</p>}
         </section>
@@ -173,7 +188,7 @@ export function AegAutomationDialog() {
         void choose.then(path => {
           if (!canRespondToAutomationDialog(event.runId, automationStore.get())) return;
           return automationAPI.respondDialog(event.runId, event.requestId, {
-            button: "OK", values: { path: Array.isArray(path) ? path : path || null },
+            button: "OK", values: { path: Array.isArray(path) ? path.length ? path : null : path || null },
           });
         }).catch(error => {
           if (!canRespondToAutomationDialog(event.runId, automationStore.get())) return;
@@ -219,7 +234,7 @@ export function AegAutomationDialog() {
       });
   };
   const setValue = (name: string, value: unknown) => setValues(current => ({ ...current, [name]: value }));
-  const cancelDialog = () => respond(activeDialog?.buttons.includes("Cancel") ? "Cancel" : activeDialog?.buttons.at(-1) ?? "Cancel");
+  const cancelDialog = () => respond(activeDialog?.escapeButton ?? "");
   if (!activeDialog) return null;
 
   return <dialog ref={dialogRef} className="aeg-style-overlay-dialog aeg-automation-dialog"

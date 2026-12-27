@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -93,7 +94,7 @@ assert(not pcall(require, "ffi"))
 print("sibling-sandboxed")
 `)
 
-	trustedInfo, err := service.GrantTrust(trustedScript)
+	trustedInfo, err := grantTestTrust(t, service, trustedScript)
 	if err != nil {
 		t.Fatalf("grant trust to one script: %v", err)
 	}
@@ -151,7 +152,7 @@ local ready = assert(io.open("started", "w"))
 ready:close()
 while true do end
 `)
-	info, err := service.GrantTrust(entry)
+	info, err := grantTestTrust(t, service, entry)
 	if err != nil {
 		t.Fatalf("grant trust: %v", err)
 	}
@@ -198,7 +199,7 @@ local ready = assert(io.open("started", "w"))
 ready:close()
 while true do end
 `)
-	firstGrant, err := service.GrantTrust(entry)
+	firstGrant, err := grantTestTrust(t, service, entry)
 	if err != nil {
 		t.Fatalf("grant initial bundle trust: %v", err)
 	}
@@ -215,7 +216,7 @@ while true do end
 
 	waitForTestFile(t, filepath.Join(scriptDirectory, "started"), "initial trusted bundle did not start")
 	writeLua(t, entry, `print("replacement bundle")`)
-	secondGrant, err := service.GrantTrust(entry)
+	secondGrant, err := grantTestTrust(t, service, entry)
 	if err != nil {
 		t.Fatalf("grant replacement bundle trust: %v", err)
 	}
@@ -244,7 +245,7 @@ local ready = assert(io.open("started", "w"))
 ready:close()
 while true do end
 `)
-	if _, err := service.GrantTrust(entry); err != nil {
+	if _, err := grantTestTrust(t, service, entry); err != nil {
 		t.Fatalf("grant fixture trust: %v", err)
 	}
 	type runOutcome struct {
@@ -314,7 +315,7 @@ func TestEditingScriptBundleInvalidatesItsTrustGrant(t *testing.T) {
 	helper := filepath.Join(scriptDirectory, "helper.lua")
 	writeLua(t, entry, `include("helper.lua")`)
 	writeLua(t, helper, `return "v1"`)
-	granted, err := service.GrantTrust(entry)
+	granted, err := grantTestTrust(t, service, entry)
 	if err != nil {
 		t.Fatalf("grant trust: %v", err)
 	}
@@ -325,6 +326,61 @@ func TestEditingScriptBundleInvalidatesItsTrustGrant(t *testing.T) {
 	}
 	if current.ID == granted.ID || current.Trusted {
 		t.Fatalf("edited Lua bundle inherited trust: before=%+v after=%+v", granted, current)
+	}
+}
+
+func TestEditingSharedIncludeInvalidatesItsTrustGrant(t *testing.T) {
+	service := newTestService(t)
+	entry := filepath.Join(t.TempDir(), "main.lua")
+	helper := filepath.Join(service.AutomationDirectories()["include"], "helper.lua")
+	writeLua(t, entry, `print(require("helper"))`)
+	writeLua(t, helper, `return "first version"`)
+	before, err := grantTestTrust(t, service, entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLua(t, helper, `return "second version"`)
+	result, err := service.RunScript(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Trusted || result.ScriptID == before.ID || !strings.Contains(result.Stdout, "second version") {
+		t.Fatalf("updated include inherited the previous grant: %+v", result)
+	}
+}
+
+func TestTrustConfirmationAppliesOnlyToTheSelectedSnapshot(t *testing.T) {
+	service := newTestServiceWithoutRuntime(t)
+	entry := filepath.Join(t.TempDir(), "main.lua")
+	helper := filepath.Join(service.AutomationDirectories()["include"], "helper.lua")
+	writeLua(t, entry, `print(require("helper"))`)
+	writeLua(t, helper, `return "first version"`)
+	selected, err := service.InspectScript(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	service.confirmTrust = func(context.Context, ScriptInfo) (bool, error) { return false, nil }
+	denied, err := service.GrantTrust(ctx, entry, selected.ID)
+	if err != nil || denied.Trusted || len(service.TrustedScripts()) != 0 {
+		t.Fatalf("declined confirmation created a grant: %+v, %v", denied, err)
+	}
+	service.confirmTrust = func(_ context.Context, offered ScriptInfo) (bool, error) {
+		if offered.ID != selected.ID || offered.Path != selected.Path {
+			t.Errorf("unexpected confirmation: %+v", offered)
+		}
+		writeLua(t, helper, `return "second version"`)
+		return true, nil
+	}
+	if _, err := service.GrantTrust(ctx, entry, selected.ID); err == nil {
+		t.Fatal("a dependency changed during confirmation")
+	}
+	service.confirmTrust = func(context.Context, ScriptInfo) (bool, error) {
+		t.Error("a stale selection should be rejected before prompting")
+		return true, nil
+	}
+	if _, err := service.GrantTrust(ctx, entry, selected.ID); err == nil || len(service.TrustedScripts()) != 0 {
+		t.Fatalf("a stale selection was granted trust: %v", err)
 	}
 }
 
@@ -349,7 +405,7 @@ assert(not lateRequireOk, "require loaded a dependency added after the trusted b
 print("trusted-bundle-snapshot-ok")
 `)
 	writeLua(t, helper, `return "bundle-v1"`)
-	if _, err := service.GrantTrust(entry); err != nil {
+	if _, err := grantTestTrust(t, service, entry); err != nil {
 		t.Fatalf("grant bundle snapshot trust: %v", err)
 	}
 	type runOutcome struct {
@@ -441,7 +497,7 @@ func TestTrustGrantAndRevocationPersistAcrossServiceRestart(t *testing.T) {
 	writeLua(t, entry, `print("persistent trust fixture")`)
 	newService := func() *Service {
 		t.Helper()
-		service, err := NewService(Config{DataDirectory: dataDirectory})
+		service, err := NewService(Config{DataDirectory: dataDirectory, ConfirmTrust: confirmTestTrust})
 		if err != nil {
 			t.Fatalf("create automation service: %v", err)
 		}
@@ -449,7 +505,7 @@ func TestTrustGrantAndRevocationPersistAcrossServiceRestart(t *testing.T) {
 	}
 
 	first := newService()
-	granted, err := first.GrantTrust(entry)
+	granted, err := grantTestTrust(t, first, entry)
 	if err != nil {
 		t.Fatalf("persist trust grant: %v", err)
 	}
@@ -543,6 +599,7 @@ func newTestService(t *testing.T) *Service {
 	service, err := NewService(Config{
 		DataDirectory:    t.TempDir(),
 		RuntimeDirectory: runtimeDirectory,
+		ConfirmTrust:     confirmTestTrust,
 	})
 	if err != nil {
 		t.Fatalf("create automation service: %v", err)
@@ -552,7 +609,7 @@ func newTestService(t *testing.T) *Service {
 
 func newTestServiceWithoutRuntime(t *testing.T) *Service {
 	t.Helper()
-	service, err := NewService(Config{DataDirectory: t.TempDir()})
+	service, err := NewService(Config{DataDirectory: t.TempDir(), ConfirmTrust: confirmTestTrust})
 	if err != nil {
 		t.Fatalf("create automation service: %v", err)
 	}
@@ -599,4 +656,15 @@ func writeLua(t *testing.T, path, source string) {
 	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
 		t.Fatalf("write Lua fixture %s: %v", path, err)
 	}
+}
+
+func confirmTestTrust(context.Context, ScriptInfo) (bool, error) { return true, nil }
+
+func grantTestTrust(t *testing.T, service *Service, path string) (ScriptInfo, error) {
+	t.Helper()
+	info, err := service.InspectScript(path)
+	if err != nil {
+		return ScriptInfo{}, err
+	}
+	return service.GrantTrust(context.Background(), info.Path, info.ID)
 }

@@ -171,7 +171,7 @@ end)
 		t.Fatalf("load macro fixture: %v", err)
 	}
 
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID:     "ticket41-macro-fixture",
 		Path:      entry,
 		MacroName: "Append",
@@ -219,6 +219,8 @@ func TestMacroDialogUsesNativeDefaultAndCustomButtonReturnValues(t *testing.T) {
 			button := "Apply"
 			if dialog.DefaultButtons {
 				button = "OK"
+			} else if dialog.EscapeButton == "放弃" {
+				button = "放弃"
 			}
 			if err := service.RespondMacroDialog(dialog.RunID, dialog.RequestID, DialogResponse{Button: button}); err != nil {
 				t.Errorf("respond to macro dialog: %v", err)
@@ -242,6 +244,12 @@ aegisub.register_macro("Custom", "", function(subs)
   line.text = type(button) .. ":" .. tostring(button)
   subs[1] = line
 end)
+aegisub.register_macro("Custom cancel", "", function(subs)
+  local button = aegisub.dialog.display({}, {"应用", "放弃"}, {ok = "应用", cancel = "放弃"})
+  local line = subs[1]
+  line.text = type(button) .. ":" .. tostring(button)
+  subs[1] = line
+end)
 `)
 	if _, err := service.LoadScript(entry, false); err != nil {
 		t.Fatalf("load dialog fixture: %v", err)
@@ -253,8 +261,9 @@ end)
 	}{
 		{name: "Default", want: "string:", wantTitle: "Default"},
 		{name: "Custom", want: "string:Apply", wantTitle: "Custom dialog title"},
+		{name: "Custom cancel", want: "boolean:false", wantTitle: "Custom cancel"},
 	} {
-		result, err := service.RunMacro(RunMacroRequest{
+		result, err := runTestMacro(t, service, RunMacroRequest{
 			RunID: "button-" + test.name, Path: entry, MacroName: test.name,
 			InputJSON: `{"lines":[{"class":"dialogue","text":"before","_nnk_id":"event-1"}],"selection":[],"active":0}`,
 		})
@@ -290,7 +299,7 @@ end, nil, function() return false end)
 	if _, err := service.LoadScript(entry, false); err != nil {
 		t.Fatalf("load toggle fixture: %v", err)
 	}
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "toggle-fixture", Path: entry, MacroName: "Toggle",
 		InputJSON: `{"lines":[{"class":"dialogue","text":"before","_nnk_id":"event-1"}],"selection":[1],"active":1}`,
 	})
@@ -336,7 +345,7 @@ end)
 		{name: "indexed replacement commits field changes", macroName: "Replace subtitle line", wantText: "committed change"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := service.RunMacro(RunMacroRequest{
+			result, err := runTestMacro(t, service, RunMacroRequest{
 				RunID: test.name, Path: entry, MacroName: test.macroName,
 				InputJSON: `{"lines":[{"class":"dialogue","text":"before","_nnk_id":"event-1"}],"selection":[1],"active":1}`,
 			})
@@ -373,7 +382,7 @@ end)
 		t.Fatalf("load active-check fixture: %v", err)
 	}
 
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "ticket41-active-check", Path: entry, MacroName: "Toggle", CheckActive: true,
 		InputJSON: `{"lines":[{"class":"dialogue","text":"checked","_nnk_id":"event-1"}],"selection":[1],"active":1}`,
 	})
@@ -434,7 +443,7 @@ aegisub.register_macro("Write during active", "", function() end, function() ret
 
 	query := func(name, inputJSON string, checkActive, wantEnabled, wantActive bool, wantHelp string) map[string]any {
 		t.Helper()
-		result, err := service.RunMacro(RunMacroRequest{
+		result, err := runTestMacro(t, service, RunMacroRequest{
 			RunID: "ticket41-validation-check", Path: entry, MacroName: name,
 			CheckActive: checkActive, CheckValidation: true, InputJSON: inputJSON,
 		})
@@ -515,7 +524,7 @@ end)
 	if _, err := service.LoadScript(entry, false); err != nil {
 		t.Fatalf("load text-measurement fixture: %v", err)
 	}
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "ticket41-validation-text-extents", Path: entry, MacroName: "Measure selected text",
 		CheckValidation: true,
 		InputJSON:       `{"lines":[{"class":"dialogue","text":"measured"}],"selection":[1],"active":1}`,
@@ -558,12 +567,72 @@ end)
 	if err != nil || !loaded.Loaded {
 		t.Fatalf("default Unicode include did not register the script: info=%+v err=%v", loaded, err)
 	}
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "unicode-fixture", Path: entry, MacroName: "Count",
 		InputJSON: `{"lines":[{"class":"dialogue","text":"before","_nnk_id":"event-1"}],"selection":[],"active":0}`,
 	})
 	if err != nil {
 		t.Fatalf("run Unicode helper macro: %v; stderr=%q", err, result.Stderr)
+	}
+}
+
+func TestCommonBundledMacrosKeepRowIdentityAndSelection(t *testing.T) {
+	service, err := NewService(Config{
+		DataDirectory:       t.TempDir(),
+		RuntimeDirectory:    testLuaRuntimeDirectory(t),
+		AutomationDirectory: filepath.Join("..", "app", "automation"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded := map[string]ScriptInfo{}
+	for _, script := range service.RescanAutoload(false) {
+		loaded[script.Name] = script
+	}
+	for _, test := range []struct {
+		script, macro, input, text string
+	}{
+		{"Strip tags", "Strip tags", `{"class":"dialogue","text":"{\\i1}字幕","effect":""}`, "字幕"},
+		{"Clean Tags", "Clean Tags", `{"class":"dialogue","text":"字幕","effect":"","comment":false}`, "字幕"},
+		{"Add k tags - 添加k标签", "Add k tags - 添加k标签/k1", `{"class":"dialogue","text":"字幕","start_time":0,"end_time":500}`, `{\k1}字{\k1}幕`},
+		{"Delete FX - 删除fx行", "Delete FX - 删除fx行", `{"class":"dialogue","text":"generated","effect":"fx"}`, "caption"},
+	} {
+		t.Run(test.script, func(t *testing.T) {
+			script := loaded[test.script]
+			if !script.Loaded || script.Trusted {
+				t.Fatalf("common bundled script was not loaded in the restricted profile: %+v", script)
+			}
+			input := `{"lines":[` + strings.TrimSuffix(test.input, "}") + `,"_nnk_id":"first"},` +
+				`{"class":"dialogue","text":"caption","effect":"","_nnk_id":"second"}],"selection":[2],"active":2}`
+			if test.script != "Delete FX - 删除fx行" {
+				input = strings.Replace(input, `"selection":[2],"active":2`, `"selection":[1],"active":1`, 1)
+			}
+			result, err := runTestMacro(t, service, RunMacroRequest{
+				RunID: "bundled-common", Path: script.Path, MacroName: test.macro, InputJSON: input,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output struct {
+				Lines []struct {
+					ID   string `json:"_nnk_id"`
+					Text string
+				}
+				Selection []int
+				Active    int
+			}
+			if err := json.Unmarshal([]byte(result.OutputJSON), &output); err != nil {
+				t.Fatal(err)
+			}
+			wantID, wantCount := "first", 2
+			if test.script == "Delete FX - 删除fx行" {
+				wantID, wantCount = "second", 1
+			}
+			if len(output.Lines) != wantCount || output.Lines[0].ID != wantID || output.Lines[0].Text != test.text ||
+				len(output.Selection) != 1 || output.Selection[0] != 1 || output.Active != 1 {
+				t.Fatalf("unexpected bundled macro candidate: %+v", output)
+			}
+		})
 	}
 }
 
@@ -608,7 +677,7 @@ func TestBundledKaraokeTemplaterRunsOnASSRowsWithoutNNKKaraoke(t *testing.T) {
 		{"class":"dialogue","comment":true,"layer":0,"start_time":0,"end_time":0,"style":"Default","actor":"","margin_l":0,"margin_r":0,"margin_t":0,"margin_b":0,"effect":"code once","text":"_G.assert(_G.ass_color(255, 0, 0) == '&H0000FF&'); local r, g, b = _G.HSV_to_RGB(0, 1, 1); _G.assert(math.floor(r + 0.5) == 255 and math.floor(g + 0.5) == 0 and math.floor(b + 0.5) == 0); local hr, hg, hb = _G.HSL_to_RGB(0, 1, 0.5); _G.assert(hr == 255 and hg == 0 and hb == 0); local gr, gg, gb = _G.HSL_to_RGB(0, 0, 0.5); _G.assert(gr == 128 and gg == 128 and gb == 128); local t = {}; t.self = t; local c = _G.table.copy_deep(t); _G.assert(c ~= t and c.self == c)"},
 		{"class":"dialogue","comment":false,"layer":2,"start_time":1000,"end_time":2000,"style":"Default","actor":"Speaker","margin_l":0,"margin_r":0,"margin_t":0,"margin_b":0,"effect":"","text":"{\\p1}m 0 0 l 10 10{\\p0}字幕A","_nnk_id":"real-event"}
 	],"selection":[7],"active":7}`
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "karaoke-templater-no-k", Path: templater.Path, MacroName: "Apply karaoke template", InputJSON: input,
 	})
 	if err != nil {
@@ -660,7 +729,7 @@ end)
 	if _, err := service.LoadScript(entry, false); err != nil {
 		t.Fatalf("load karaoke drawing fixture: %v", err)
 	}
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "karaoke-drawing-fixture", Path: entry, MacroName: "Inspect karaoke",
 		InputJSON: `{"lines":[{"class":"dialogue","text":"{\\p1}m 0 0 l 10 10{\\p0}字幕A","_nnk_id":"drawing-event"}],"selection":[],"active":0}`,
 	})
@@ -710,7 +779,7 @@ end)
 		`{"class":"dialogue","text":"{\\p-1}m 0 0 l 10 10{\\p0}A"},` +
 		`{"class":"dialogue","text":"{\\p1}m 0 0{\\p}A"}` +
 		`] ,"selection":[],"active":0}`
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "karaoke-tag-compatibility", Path: entry, MacroName: "Inspect karaoke tags", InputJSON: input,
 	})
 	if err != nil {
@@ -781,7 +850,7 @@ func TestBundledKaraokeTemplaterAppliesKaraokeTimingRepeatFXGroupsAndFurigana(t 
 		{"class":"dialogue","comment":false,"layer":1,"start_time":2000,"end_time":3000,"style":"Default","actor":"Guest","margin_l":0,"margin_r":0,"margin_t":0,"margin_b":0,"effect":"","text":"{\\-jump}J","_nnk_id":"inline-fx-line"},
 		{"class":"dialogue","comment":false,"layer":1,"start_time":3000,"end_time":4000,"style":"Default","actor":"Furi","margin_l":0,"margin_r":0,"margin_t":0,"margin_b":0,"effect":"","text":"漢字|かんじ","_nnk_id":"furigana-line"}
 	],"selection":[],"active":0}`
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "karaoke-templater-modifiers", Path: templater.Path, MacroName: "Apply karaoke template", InputJSON: input,
 	})
 	if err != nil {
@@ -832,7 +901,7 @@ func TestRegistrationInspectionsShareRevocationAndShutdownLifecycle(t *testing.T
 while true do end
 aegisub.register_macro("Never reached", "", function() end)
 `)
-	trusted, err := service.GrantTrust(entry)
+	trusted, err := grantTestTrust(t, service, entry)
 	if err != nil {
 		t.Fatalf("grant fixture trust: %v", err)
 	}
@@ -848,9 +917,15 @@ aegisub.register_macro("Never reached", "", function() end)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		service.mu.Lock()
-		active := len(service.active[trusted.ID])
+		active := false
+		for _, run := range service.activeByID {
+			if run.scriptID == trusted.ID {
+				active = true
+				break
+			}
+		}
 		service.mu.Unlock()
-		if active > 0 {
+		if active {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -929,7 +1004,7 @@ end)
 	}
 	finished := make(chan error, 1)
 	go func() {
-		result, err := service.RunMacro(RunMacroRequest{
+		result, err := runTestMacro(t, service, RunMacroRequest{
 			RunID: "cancel-fixture", Path: entry, MacroName: "Loop",
 			InputJSON: `{"lines":[],"selection":[],"active":0}`,
 		})
@@ -952,6 +1027,62 @@ end)
 	}
 }
 
+func TestClosingEditorCancelsMacroWithPendingDialog(t *testing.T) {
+	service := newTestService(t)
+	entry := filepath.Join(t.TempDir(), "editor-close.lua")
+	writeLua(t, entry, `
+aegisub.register_macro("Confirm edit", "", function(subs)
+  local line = subs[1]
+  line.text = "uncommitted"
+  subs[1] = line
+  aegisub.dialog.display({{class = "label", label = "Confirm edit"}})
+end)
+`)
+	if info, err := service.LoadScript(entry, false); err != nil || !info.Loaded {
+		t.Fatalf("load macro: %+v, %v", info, err)
+	}
+	dialogs := make(chan DialogEvent, 1)
+	service.eventEmitter = func(name string, payload any) {
+		if name == "automation:dialog" {
+			dialogs <- payload.(DialogEvent)
+		}
+	}
+	request := RunMacroRequest{RunID: "editor-close", Path: entry, MacroName: "Confirm edit",
+		InputJSON: `{"lines":[{"class":"dialogue","text":"before"}],"selection":[1],"active":1}`}
+	finished := make(chan error, 1)
+	go func() {
+		result, err := runTestMacro(t, service, request)
+		if result.OutputJSON != "" {
+			err = errors.New("closing the editor returned a subtitle candidate")
+		}
+		finished <- err
+	}()
+	var dialog DialogEvent
+	select {
+	case dialog = <-dialogs:
+	case <-time.After(5 * time.Second):
+		t.Fatal("macro did not reach its dialog")
+	}
+	if err := SetEditorActive(service, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; !errors.Is(err, context.Canceled) {
+		t.Fatalf("closed-editor macro finished with %v", err)
+	}
+	if err := service.RespondMacroDialog(dialog.RunID, dialog.RequestID, DialogResponse{}); err == nil {
+		t.Fatal("closed editor left a dialog waiting for input")
+	}
+	if _, err := runTestMacro(t, service, request); err == nil {
+		t.Fatal("macro ran after the editor closed")
+	}
+	if err := SetEditorActive(service, true); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := service.LoadScript(entry, false); err != nil || !info.Loaded {
+		t.Fatalf("reopen editor could not load a script: %+v, %v", info, err)
+	}
+}
+
 func TestMacroFailureDoesNotReturnPartiallyEditedCandidate(t *testing.T) {
 	service := newTestService(t)
 	entry := filepath.Join(t.TempDir(), "failure-fixture.lua")
@@ -966,7 +1097,7 @@ end)
 	if _, err := service.LoadScript(entry, false); err != nil {
 		t.Fatalf("load failure fixture: %v", err)
 	}
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "failure-fixture", Path: entry, MacroName: "Fail",
 		InputJSON: `{"lines":[{"class":"dialogue","text":"before","_nnk_id":"event-1"}],"selection":[1],"active":1}`,
 	})
@@ -975,6 +1106,119 @@ end)
 	}
 	if result.OutputJSON != "" {
 		t.Fatalf("failed macro returned a partial subtitle candidate: %s", result.OutputJSON)
+	}
+}
+
+func TestMacroCancellationDoesNotPublishAResultWhenTheScriptHandlesTheError(t *testing.T) {
+	service := newTestService(t)
+	entry := filepath.Join(t.TempDir(), "cancel.lua")
+	writeLua(t, entry, `
+aegisub.register_macro("Cancel", "", function(subs)
+  local line = subs[1]
+  line.text = "candidate only"
+  subs[1] = line
+  pcall(aegisub.cancel)
+end)
+`)
+	if info, err := service.LoadScript(entry, false); err != nil || !info.Loaded {
+		t.Fatalf("load macro: %+v, %v", info, err)
+	}
+	result, err := runTestMacro(t, service, RunMacroRequest{
+		RunID: "cancel-handled", Path: entry, MacroName: "Cancel",
+		InputJSON: `{"lines":[{"class":"dialogue","text":"before"}],"selection":[1],"active":1}`,
+	})
+	if !errors.Is(err, ErrMacroCanceled) || result.OutputJSON != "" {
+		t.Fatalf("cancelled macro returned a candidate: %+v, %v", result, err)
+	}
+}
+
+func TestMacroDrainsTheFinalWorkerResultAtProcessExit(t *testing.T) {
+	service := newTestService(t)
+	entry := filepath.Join(t.TempDir(), "complete.lua")
+	writeLua(t, entry, `
+aegisub.register_macro("Complete", "", function(subs)
+  print(string.rep("render diagnostic ", 65536))
+  local line = subs[1]
+  line.text = string.rep("caption ", 65536)
+  subs[1] = line
+end)
+`)
+	if info, err := service.LoadScript(entry, false); err != nil || !info.Loaded {
+		t.Fatalf("load macro: %+v, %v", info, err)
+	}
+	result, err := runTestMacro(t, service, RunMacroRequest{
+		RunID: "complete", Path: entry, MacroName: "Complete",
+		InputJSON: `{"lines":[{"class":"dialogue","text":"before","_nnk_id":"event-1"}],"selection":[1],"active":1}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output struct{ Lines []struct{ Text string } }
+	if err := json.Unmarshal([]byte(result.OutputJSON), &output); err != nil {
+		t.Fatal(err)
+	}
+	if len(output.Lines) != 1 || output.Lines[0].Text != strings.Repeat("caption ", 65536) {
+		t.Fatal("worker result lost part of the final subtitle")
+	}
+	if !strings.Contains(result.Stdout, "[automation output truncated]") {
+		t.Fatal("script diagnostics were not bounded independently of macro results")
+	}
+}
+
+func TestMacroStartsOnlyForAnUncancelledReservationAndSelectedScript(t *testing.T) {
+	service := newTestService(t)
+	entry := filepath.Join(t.TempDir(), "edit.lua")
+	writeLua(t, entry, `aegisub.register_macro("Edit", "", function() aegisub.log("original") end)`)
+	selected, err := service.LoadScript(entry, false)
+	if err != nil || !selected.Loaded {
+		t.Fatalf("load selected script: %+v, %v", selected, err)
+	}
+	service.eventEmitter = func(name string, payload any) {
+		t.Errorf("unstarted macro emitted %s", name)
+	}
+	request := RunMacroRequest{RunID: "uploading", Path: entry, ScriptID: selected.ID, MacroName: "Edit",
+		InputJSON: `{"lines":[{"class":"dialogue","text":"` + strings.Repeat("caption ", 65536) + `"}]}`}
+	if err := service.ReserveMacroRun(request.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.CancelMacro(request.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := service.RunMacro(context.Background(), request); !errors.Is(err, context.Canceled) || result.OutputJSON != "" {
+		t.Fatalf("cancelled upload reached Lua: %+v, %v", result, err)
+	}
+	writeLua(t, entry, `aegisub.register_macro("Edit", "", function() aegisub.log("replacement") end)`)
+	if info, err := service.ReloadScript(entry); err != nil || !info.Loaded {
+		t.Fatalf("reload edited script: %+v, %v", info, err)
+	}
+	request.RunID = "stale-menu"
+	if err := service.ReserveMacroRun(request.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := service.RunMacro(context.Background(), request); err == nil || result.OutputJSON != "" {
+		t.Fatalf("stale menu ran a reloaded script: %+v, %v", result, err)
+	}
+}
+
+func TestInvalidUserIncludeIsReportedWithoutLoadingBundledNamesake(t *testing.T) {
+	bundled := t.TempDir()
+	include := filepath.Join(bundled, "include")
+	if err := os.Mkdir(include, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeLua(t, filepath.Join(include, "shared.lua"), `return "bundled value"`)
+	service, err := NewService(Config{
+		DataDirectory: t.TempDir(), RuntimeDirectory: testLuaRuntimeDirectory(t), AutomationDirectory: bundled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLua(t, filepath.Join(service.AutomationDirectories()["include"], "shared.lua"), `local value =`)
+	entry := filepath.Join(t.TempDir(), "include.lua")
+	writeLua(t, entry, `script_name = include("shared.lua")`)
+	info, err := service.LoadScript(entry, false)
+	if err != nil || info.Loaded || !strings.Contains(info.Reason, "user-include") {
+		t.Fatalf("user include error was hidden: %+v, %v", info, err)
 	}
 }
 
@@ -991,6 +1235,13 @@ func TestMacroFileDialogReturnsSelectedPathToLua(t *testing.T) {
 			if dialog.Kind != "file-open" {
 				return
 			}
+			if dialog.Options["title"] != "Open subtitle" || dialog.Options["directory"] != "C:\\Subtitles" {
+				t.Errorf("native dialog positional options were lost: %+v", dialog.Options)
+			}
+			filters, _ := dialog.Options["filters"].([]any)
+			if len(filters) != 1 {
+				t.Errorf("native wildcard was not converted to a filter: %+v", dialog.Options)
+			}
 			if err := service.RespondMacroDialog(dialog.RunID, dialog.RequestID, DialogResponse{
 				Values: map[string]any{"path": `C:\\captured.ass`},
 			}); err != nil {
@@ -1005,14 +1256,14 @@ func TestMacroFileDialogReturnsSelectedPathToLua(t *testing.T) {
 	writeLua(t, entry, `
 aegisub.register_macro("Open", "", function(subs)
   local line = subs[1]
-  line.text = aegisub.dialog.open({ title = "Open subtitle" })
+  line.text = aegisub.dialog.open("Open subtitle", [[C:\Subtitles]], "", "ASS subtitles|*.ass", false)
   subs[1] = line
 end)
 `)
 	if _, err := service.LoadScript(entry, false); err != nil {
 		t.Fatalf("load file dialog fixture: %v", err)
 	}
-	result, err := service.RunMacro(RunMacroRequest{
+	result, err := runTestMacro(t, service, RunMacroRequest{
 		RunID: "file-dialog-fixture", Path: entry, MacroName: "Open",
 		InputJSON: `{"lines":[{"class":"dialogue","text":"before","_nnk_id":"event-1"}],"selection":[],"active":0}`,
 	})
@@ -1028,4 +1279,19 @@ end)
 	if output.Lines[0]["text"] != `C:\\captured.ass` {
 		t.Fatalf("Lua did not receive the selected file path: %+v", output.Lines)
 	}
+}
+
+func runTestMacro(t *testing.T, service *Service, request RunMacroRequest) (MacroRunResult, error) {
+	t.Helper()
+	script, ok := service.scriptAtPath(request.Path)
+	if !ok {
+		t.Fatalf("macro fixture is not registered: %s", request.Path)
+	}
+	request.ScriptID = script.ID
+	if !request.CheckActive && !request.CheckValidation {
+		if err := service.ReserveMacroRun(request.RunID); err != nil {
+			return MacroRunResult{}, err
+		}
+	}
+	return service.RunMacro(context.Background(), request)
 }

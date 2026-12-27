@@ -21,6 +21,13 @@ import * as library$0 from "../library/models.js";
 import * as $models from "./models.js";
 
 /**
+ * AutomationTrustPath gives the current confirmation window its script path.
+ */
+export function AutomationTrustPath(token: string): $CancellablePromise<string> {
+    return $Call.ByID(1203340906, token);
+}
+
+/**
  * CancelQuit is called when the user backs out of a window's close prompt.
  */
 export function CancelQuit(): $CancellablePromise<void> {
@@ -117,6 +124,13 @@ export function PrepareAeg(): $CancellablePromise<void> {
  */
 export function RequestQuit(): $CancellablePromise<void> {
     return $Call.ByID(85445420);
+}
+
+/**
+ * ResolveAutomationTrust completes the currently displayed request once.
+ */
+export function ResolveAutomationTrust(token: string, confirmed: boolean): $CancellablePromise<void> {
+    return $Call.ByID(4162375857, token, confirmed);
 }
 
 /**

@@ -246,9 +246,9 @@ function updateAutomationEvent(event: SharedAssEvent, row: Record<string, unknow
   }
 }
 
-function createAutomationEvent(document: SharedSubtitleDocument, row: Record<string, unknown>): SharedAssEvent {
+function createAutomationEvent(document: SharedSubtitleDocument, orderIndex: number, row: Record<string, unknown>): SharedAssEvent {
   const { kind, fields, text } = requiredLuaDialogue(row);
-  const format = assEventFormatAtOrderPosition(document, document.eventOrder.length);
+  const format = assEventFormatAtOrderPosition(document, orderIndex);
   const values = new Map<string, string>(Object.entries(fields));
   values.set("text", text);
   for (const field of format) {
@@ -295,9 +295,29 @@ function styleFieldValue(row: Record<string, unknown>, field: string, fallback: 
   return String(value);
 }
 
+function validateAutomationStyle(row: Record<string, unknown>) {
+  for (const key of ["name", "fontname", "color1", "color2", "color3", "color4"]) {
+    if (typeof row[key] !== "string" && typeof row[key] !== "number")
+      throw new Error(`自动化样式字段“${key}”缺失或无效（需要 string）`);
+  }
+  for (const key of ["bold", "italic", "underline", "strikeout"]) {
+    if (typeof row[key] !== "boolean")
+      throw new Error(`自动化样式字段“${key}”缺失或无效（需要 boolean）`);
+  }
+  for (const key of ["fontsize", "scale_x", "scale_y", "spacing", "angle", "borderstyle", "outline", "shadow",
+    "align", "margin_l", "margin_r", "margin_t", "encoding"]) {
+    const value = row[key];
+    if (!(typeof value === "number" || typeof value === "string" && value.trim()) || !Number.isFinite(Number(value)))
+      throw new Error(`自动化样式字段“${key}”缺失或无效（需要 number）`);
+  }
+}
+
 function updateAutomationStyle(style: SharedAssStyle, row: Record<string, unknown>) {
+  const input = automationStyle(style) as Record<string, unknown>;
   for (const [index, field] of style.format.entries()) {
     const key = field.trim().toLowerCase();
+    const alias = styleFieldAlias(key);
+    if (Object.hasOwn(input, alias) && row[alias] === input[alias]) continue;
     const fallback = style.fields[key] ?? style.rawValues[index] ?? "";
     const value = styleFieldValue(row, key, fallback);
     if (value !== fallback) style.fields[key] = value;
@@ -305,15 +325,35 @@ function updateAutomationStyle(style: SharedAssStyle, row: Record<string, unknow
 }
 
 function createAutomationStyle(template: SharedAssStyle, row: Record<string, unknown>): SharedAssStyle {
+  const fields = Object.fromEntries(template.format.map(name => [
+    name.trim().toLowerCase(), styleFieldValue(row, name, ""),
+  ]));
   const style: SharedAssStyle = {
     id: `automation-style-${crypto.randomUUID()}`,
-    format: [...template.format], fields: { ...template.fields }, prefix: template.prefix,
-    rawValues: [...template.rawValues], originalLine: "", ending: template.ending,
+    format: [...template.format], fields, prefix: template.prefix,
+    rawValues: template.format.map(name => fields[name.trim().toLowerCase()]), originalLine: "", ending: template.ending,
   };
-  updateAutomationStyle(style, row);
-  style.rawValues = style.format.map((field, index) => style.fields[field.trim().toLowerCase()] ?? style.rawValues[index] ?? "");
   style.originalLine = style.prefix + style.rawValues.join(",");
   return style;
+}
+
+function insertAutomationStyleNodes(
+  document: SharedSubtitleDocument, outputStyles: readonly SharedAssStyle[], originalStyleIDs: ReadonlySet<string>,
+) {
+  const inserted: { kind: "style"; styleId: string }[] = [];
+  let lastStyleNode = -1;
+  for (const style of outputStyles) {
+    if (!originalStyleIDs.has(style.id)) {
+      inserted.push({ kind: "style", styleId: style.id });
+      continue;
+    }
+    const nodeIndex = document.nodes.findIndex(node => node.kind === "style" && node.styleId === style.id);
+    if (nodeIndex < 0) throw new Error("ASS 文档缺少原有 Style 节点");
+    if (inserted.length) document.nodes.splice(nodeIndex, 0, ...inserted);
+    lastStyleNode = nodeIndex + inserted.length;
+    inserted.length = 0;
+  }
+  if (inserted.length) document.nodes.splice(lastStyleNode + 1, 0, ...inserted);
 }
 
 function assertAutomationInfoUnchanged(document: SharedSubtitleDocument, lines: readonly Record<string, unknown>[]) {
@@ -369,29 +409,26 @@ export function applyAutomationOutput(
   const usedStyleIDs = new Set<string>();
   const outputStyles: SharedAssStyle[] = [];
   const outputOriginalStyleIDs: string[] = [];
-  const outputNewStyles: SharedAssStyle[] = [];
   const originalIDs = new Set(candidate.events.map(event => event.id));
   const usedIDs = new Set<string>();
   const outputIDs: string[] = [];
   const outputEventIDByTableIndex: (string | null)[] = [];
+  const pendingEvents = new Map<number, Record<string, unknown>>();
   const insertedDialogueIDs: string[] = [];
-  const styleTemplate = candidate.styles[0];
-  let sawOriginalStyle = false;
   for (const row of output.lines) {
     const className = String(row.class ?? "").toLowerCase();
     if (className === "info") { outputEventIDByTableIndex.push(null); continue; }
     if (className === "style") {
+      validateAutomationStyle(row);
       const rowID = typeof row._nnk_id === "string" ? row._nnk_id : "";
       let style = rowID && originalStyleIDs.has(rowID) && !usedStyleIDs.has(rowID)
         ? candidate.styles.find(item => item.id === rowID) : undefined;
       if (!style) {
         if (rowID) throw new Error("自动化返回了重复或未知的 ASS Style 身份");
-        if (sawOriginalStyle) throw new Error("自动化在现有 ASS Style 之后插入了新 Style，候选文档未应用");
+        const styleTemplate = candidate.styles[outputOriginalStyleIDs.length] ?? candidate.styles.at(-1);
         if (!styleTemplate) throw new Error("没有可用于新建自动化样式的 ASS 格式");
         style = createAutomationStyle(styleTemplate, row);
-        outputNewStyles.push(style);
       } else {
-        sawOriginalStyle = true;
         outputOriginalStyleIDs.push(style.id);
         updateAutomationStyle(style, row);
       }
@@ -405,15 +442,15 @@ export function applyAutomationOutput(
       throw new Error(`发现未识别类型的字幕行：${className}`);
     }
     const rowID = typeof row._nnk_id === "string" ? row._nnk_id : "";
-    let event = rowID && originalIDs.has(rowID) && !usedIDs.has(rowID)
+    const event = rowID && originalIDs.has(rowID) && !usedIDs.has(rowID)
       ? candidate.events.find(item => item.id === rowID) : undefined;
     if (!event) {
-      event = createAutomationEvent(candidate, row);
-      insertAssEventAtOrder(candidate, candidate.eventOrder.length, event);
-      if (event.kind === "Dialogue") insertedDialogueIDs.push(event.id);
-    } else {
-      updateAutomationEvent(event, row);
+      if (rowID) throw new Error("自动化返回了重复或未知的 ASS Event 身份");
+      pendingEvents.set(outputEventIDByTableIndex.length, row);
+      outputEventIDByTableIndex.push(null);
+      continue;
     }
+    updateAutomationEvent(event, row);
     usedIDs.add(event.id);
     outputIDs.push(event.id);
     outputEventIDByTableIndex.push(event.id);
@@ -422,12 +459,8 @@ export function applyAutomationOutput(
     || outputOriginalStyleIDs.some((id, index) => id !== originalStyleOrder[index])) {
     throw new Error("自动化删除或重排了原有 ASS Style；候选文档未应用");
   }
+  if (outputStyles.length > originalStyleOrder.length) insertAutomationStyleNodes(candidate, outputStyles, originalStyleIDs);
   candidate.styles = outputStyles;
-  if (outputNewStyles.length) {
-    const firstStyleNode = candidate.nodes.findIndex(node => node.kind === "style");
-    if (firstStyleNode < 0) throw new Error("ASS 文档缺少 Style 节点，无法安全插入自动化样式");
-    candidate.nodes.splice(firstStyleNode, 0, ...outputNewStyles.map(style => ({ kind: "style" as const, styleId: style.id })));
-  }
   const deletedIDs = new Set([...originalIDs].filter(id => !usedIDs.has(id)));
   const sharedRows = structuredClone(sourceRows);
   const sourceSegments = [...sharedRows.segs, ...sharedRows.tracks.flatMap(track => track.segs)];
@@ -456,8 +489,20 @@ export function applyAutomationOutput(
     segs: track.segs.filter(segment => !removedSegments.has(segment)),
   }));
   removeAssEvents(candidate, deletePlan.eventIDs);
-  const survivingIDs = outputIDs.filter(id => !deletePlan.eventIDs.has(id));
-  setAssEventOrder(candidate, survivingIDs);
+  setAssEventOrder(candidate, outputIDs.filter(id => !deletePlan.eventIDs.has(id)));
+  let orderIndex = 0;
+  for (const [tableIndex, id] of outputEventIDByTableIndex.entries()) {
+    const row = pendingEvents.get(tableIndex);
+    if (row) {
+      const event = createAutomationEvent(candidate, orderIndex, row);
+      insertAssEventAtOrder(candidate, orderIndex, event);
+      outputEventIDByTableIndex[tableIndex] = event.id;
+      if (event.kind === "Dialogue") insertedDialogueIDs.push(event.id);
+      orderIndex += 1;
+    } else if (id && !deletePlan.eventIDs.has(id)) {
+      orderIndex += 1;
+    }
+  }
 
   const formatRows = {
     subtitles: sharedRows.segs,
@@ -469,7 +514,7 @@ export function applyAutomationOutput(
     },
   };
   for (const eventID of insertedDialogueIDs) {
-    if (survivingIDs.includes(eventID)) insertAegDialogueAsSharedRow(candidate, eventID, formatRows);
+    insertAegDialogueAsSharedRow(candidate, eventID, formatRows);
   }
 
   const nextEvents = new Map(candidate.events.map(event => [event.id, event]));
@@ -515,7 +560,7 @@ export function applyAutomationOutput(
   const activeOutputID = Number.isInteger(output.active) && output.active >= 1 && output.active <= outputEventIDByTableIndex.length
     ? outputEventIDByTableIndex[output.active - 1] : null;
   const activeID = activeOutputID && !deletePlan.eventIDs.has(activeOutputID) ? activeOutputID : null;
-  return { document: candidate, orderedIDs: survivingIDs, selectedIDs, activeID, ...sharedRows };
+  return { document: candidate, orderedIDs: candidate.eventOrder, selectedIDs, activeID, ...sharedRows };
 }
 
 export function automationOutputChangesDocument(

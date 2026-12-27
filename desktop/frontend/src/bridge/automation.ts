@@ -37,6 +37,7 @@ export interface AutomationDialogEvent {
   controls: Record<string, unknown>[];
   buttons: string[];
   defaultButtons: boolean;
+  escapeButton: string;
   options: Record<string, unknown>;
 }
 
@@ -214,6 +215,7 @@ export const automationMacroCommandID = (scriptID: string, macroName: string) =>
 const method = (name: string, ...args: unknown[]) =>
   Call.ByName(`github.com/Ricori/nonoka-x/desktop/internal/automation.Service.${name}`, ...args);
 const cancelRequests = new Map<string, Promise<void>>();
+const runReservations = new Map<string, Promise<unknown>>();
 
 export const automationAPI = {
   async refresh(): Promise<AutomationScript[]> {
@@ -249,35 +251,45 @@ export const automationAPI = {
     await automationAPI.refresh();
     return result;
   },
-  async grantTrust(path: string): Promise<AutomationScript> {
-    const script = await method("GrantTrust", path) as AutomationScript;
-    await automationAPI.refresh();
+  async grantTrust(path: string, expectedID: string): Promise<AutomationScript> {
+    const script = await method("GrantTrust", path, expectedID) as AutomationScript;
+    if (script.trusted) {
+      automationStore.set(state => ({
+        scripts: state.scripts.map(current => current.id === script.id ? { ...current, trusted: true } : current),
+      }));
+    }
     return script;
   },
   async revokeTrust(scriptId: string): Promise<void> {
     await method("RevokeTrust", scriptId);
     await automationAPI.refresh();
   },
-  async runMacro(path: string, macroName: string, input: unknown): Promise<AutomationMacroResult> {
+  async runMacro(script: AutomationScript, macroName: string, input: unknown): Promise<AutomationMacroResult> {
+    const inputJson = JSON.stringify(input);
     const runId = crypto.randomUUID();
+    const reservation = Promise.resolve(method("ReserveMacroRun", runId));
+    runReservations.set(runId, reservation);
     automationRunStatus.begin(runId);
     let succeeded = false;
     try {
-      const result = await method("RunMacro", { runId, path, macroName, inputJson: JSON.stringify(input) }) as AutomationMacroResult;
+      await reservation;
+      if (automationStore.get().cancelRequestedRuns.has(runId)) {
+        await automationAPI.cancelMacro(runId);
+        throw new Error("Automation macro was cancelled");
+      }
+      const result = await method("RunMacro", { runId, path: script.path, scriptId: script.id, macroName, inputJson }) as AutomationMacroResult;
+      if (automationStore.get().cancelRequestedRuns.has(runId)) throw new Error("Automation macro was cancelled");
       succeeded = true;
       return result;
     } finally {
+      if (!succeeded && !automationStore.get().cancelRequestedRuns.has(runId)) {
+        void reservation.then(() => method("CancelMacro", runId)).catch(() => {});
+      }
+      runReservations.delete(runId);
       automationRunStatus.finish(runId, succeeded);
     }
   },
-  async macroIsActive(path: string, macroName: string, input: unknown): Promise<boolean> {
-    const result = await method("RunMacro", {
-      runId: crypto.randomUUID(), path, macroName, inputJson: JSON.stringify(input), checkActive: true,
-    }) as AutomationMacroResult;
-    const output = JSON.parse(result.outputJson) as { macroActive?: unknown };
-    return output.macroActive === true;
-  },
-  async macroMenuState(path: string, macroName: string, input: object, checkActive: boolean,
+  async macroMenuState(script: AutomationScript, macroName: string, input: object, checkActive: boolean,
     checkValidation: boolean): Promise<AutomationMacroMenuState> {
     const macroInput = { ...input } as Record<string, unknown>;
     const runId = crypto.randomUUID();
@@ -285,7 +297,7 @@ export const automationAPI = {
     automationStore.set(state => ({ pendingMenuQueries: new Set([...state.pendingMenuQueries, runId]) }));
     try {
       const result = await method("RunMacro", {
-        runId, path, macroName, inputJson: JSON.stringify(macroInput), checkActive, checkValidation,
+        runId, path: script.path, scriptId: script.id, macroName, inputJson: JSON.stringify(macroInput), checkActive, checkValidation,
       }) as AutomationMacroResult;
       const output = JSON.parse(result.outputJson) as Record<string, unknown>;
       return {
@@ -336,7 +348,8 @@ export const automationAPI = {
 
     automationStore.set(state => ({ cancelRequestedRuns: new Set([...state.cancelRequestedRuns, runId]) }));
     let request: Promise<void>;
-    request = Promise.resolve().then(() => method("CancelMacro", runId) as Promise<void>).catch(error => {
+    request = Promise.resolve(runReservations.get(runId)).then(() => method("CancelMacro", runId) as Promise<void>).catch(error => {
+      if ((error instanceof Error ? error.message : String(error)) === "Automation macro run is no longer active") return;
       automationStore.set(state => {
         if (!state.cancelRequestedRuns.has(runId)) return {};
         const cancelRequestedRuns = new Set(state.cancelRequestedRuns);

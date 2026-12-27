@@ -3,13 +3,46 @@
 package automation
 
 import (
-	"context"
-	"errors"
-	"os"
+	"crypto/rand"
+	"fmt"
+	"io"
 	"os/exec"
-	"strconv"
 	"syscall"
+	"unsafe"
+
+	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
 )
+
+func prepareWorkerChannel(command *exec.Cmd) (workerChannel, error) {
+	path := `\\.\pipe\nonoka-automation-` + rand.Text()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return workerChannel{}, fmt.Errorf("identify Automation pipe owner: %w", err)
+	}
+	listener, err := winio.ListenPipe(path, &winio.PipeConfig{
+		SecurityDescriptor: "D:P(A;;GA;;;" + user.User.Sid.String() + ")",
+	})
+	if err != nil {
+		return workerChannel{}, fmt.Errorf("open Automation worker channel: %w", err)
+	}
+	command.Args = append(command.Args, path)
+	return workerChannel{
+		connect: func(processDone <-chan struct{}) (io.ReadCloser, error) {
+			accepted := make(chan struct{})
+			defer close(accepted)
+			go func() {
+				select {
+				case <-processDone:
+					_ = listener.Close()
+				case <-accepted:
+				}
+			}()
+			return listener.Accept()
+		},
+		close: func() { _ = listener.Close() },
+	}, nil
+}
 
 const (
 	automationCreateNewProcessGroup = 0x00000200
@@ -23,33 +56,28 @@ func configureAutomationProcess(command *exec.Cmd) {
 	}
 }
 
-func runAutomationProcess(ctx context.Context, command *exec.Cmd) error {
-	if err := ctx.Err(); err != nil {
-		return err
+func automationProcessTree(command *exec.Cmd) (func(), error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create Automation job: %w", err)
 	}
-	if err := command.Start(); err != nil {
-		return err
+	stop := func() { _ = windows.CloseHandle(job) }
+	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
+		stop()
+		return nil, fmt.Errorf("configure Automation job: %w", err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		terminateAutomationTree(command)
-		<-done
-		return ctx.Err()
+	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(command.Process.Pid))
+	if err != nil {
+		stop()
+		return nil, fmt.Errorf("open Automation process: %w", err)
 	}
-}
-
-func terminateAutomationTree(command *exec.Cmd) {
-	if command == nil || command.Process == nil {
-		return
+	defer windows.CloseHandle(process)
+	if err := windows.AssignProcessToJobObject(job, process); err != nil {
+		stop()
+		return nil, fmt.Errorf("assign Automation process to job: %w", err)
 	}
-	taskkill := exec.Command("taskkill", "/PID", strconv.Itoa(command.Process.Pid), "/T", "/F")
-	taskkill.SysProcAttr = &syscall.SysProcAttr{CreationFlags: automationCreateNoWindow, HideWindow: true}
-	if err := taskkill.Run(); err == nil || errors.Is(err, os.ErrProcessDone) {
-		return
-	}
-	_ = command.Process.Kill()
+	return stop, nil
 }

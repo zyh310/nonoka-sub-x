@@ -33,12 +33,11 @@ export function CancelMacro(runID: string): $CancellablePromise<void> {
 }
 
 /**
- * GrantTrust gives full process, file, and FFI access to one exact script
- * bundle. A user interface must call this only after an explicit per-script
- * confirmation; any edit to the Lua bundle changes its identity.
+ * GrantTrust requests desktop confirmation for the snapshot selected by the
+ * user. The renderer can request the prompt but cannot grant the permission.
  */
-export function GrantTrust(path: string): $CancellablePromise<$models.ScriptInfo> {
-    return $Call.ByID(1830549050, path);
+export function GrantTrust(path: string, expectedID: string): $CancellablePromise<$models.ScriptInfo> {
+    return $Call.ByID(1830549050, path, expectedID);
 }
 
 /**
@@ -77,6 +76,14 @@ export function ReloadScript(path: string): $CancellablePromise<$models.ScriptIn
  */
 export function RescanAutoload(reloadAll: boolean): $CancellablePromise<$models.ScriptInfo[] | null> {
     return $Call.ByID(2033760709, reloadAll);
+}
+
+/**
+ * ReserveMacroRun lets Stop cancel a run even while its subtitle input is
+ * still being delivered to the host.
+ */
+export function ReserveMacroRun(runID: string): $CancellablePromise<void> {
+    return $Call.ByID(1902778515, runID);
 }
 
 /**

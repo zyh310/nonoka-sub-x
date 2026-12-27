@@ -26,7 +26,7 @@ type registeredScriptMessage struct {
 // LoadScript explicitly evaluates a script's registration block in a fresh,
 // restricted Lua state. It never runs a registered macro.
 func (s *Service) LoadScript(path string, autoload bool) (ScriptInfo, error) {
-	bundle, err := readScriptBundle(path)
+	bundle, err := s.readScriptBundle(path)
 	if err != nil {
 		return ScriptInfo{}, err
 	}
@@ -40,13 +40,13 @@ func (s *Service) LoadScript(path string, autoload bool) (ScriptInfo, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	_, runID, trusted, err := s.registerRun(bundle, "", cancel)
+	run, err := s.registerRun("", "", cancel, false)
 	if err != nil {
 		return ScriptInfo{}, err
 	}
-	defer s.finishRun(bundle.id, runID)
-	info.Trusted = trusted
-	result, runErr := s.runBundleMode(ctx, bundle, info.Trusted, "inspect")
+	defer s.finishRun(run)
+	info.Trusted = s.bindRunBundle(run, bundle)
+	payload, runErr := s.inspectBundle(ctx, run, bundle, info.Trusted)
 	if runErr != nil {
 		info.Reason = runErr.Error()
 		s.mu.Lock()
@@ -55,7 +55,7 @@ func (s *Service) LoadScript(path string, autoload bool) (ScriptInfo, error) {
 		s.mu.Unlock()
 		return info, nil
 	}
-	registration, err := parseRegisteredScript(result.Stdout, s.protocolPrefix())
+	registration, err := parseRegisteredScript(payload)
 	if err != nil {
 		info.Reason = err.Error()
 		s.mu.Lock()
@@ -78,6 +78,16 @@ func (s *Service) LoadScript(path string, autoload bool) (ScriptInfo, error) {
 	s.scripts[scriptPathKey(info.Path)] = info
 	s.mu.Unlock()
 	return info, nil
+}
+
+func (s *Service) inspectBundle(ctx context.Context, run *activeRun, bundle *scriptBundle, trusted bool) (string, error) {
+	command, cleanup, err := s.prepareAutomationCommand(bundle, trusted, "inspect", nil)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	payload, _, _, _, err := s.runWorkerProtocol(ctx, command, run, "registered", false)
+	return payload, err
 }
 
 // AutomationDirectories returns the user-owned autoload and include paths,
@@ -226,21 +236,16 @@ func (s *Service) ScriptSnapshot() []ScriptInfo {
 	return result
 }
 
-func parseRegisteredScript(stdout, protocolPrefix string) (registeredScriptMessage, error) {
-	for _, line := range strings.Split(stdout, "\n") {
-		if !strings.HasPrefix(line, protocolPrefix) {
-			continue
-		}
-		var message registeredScriptMessage
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, protocolPrefix)), &message); err != nil {
-			return registeredScriptMessage{}, fmt.Errorf("read Automation script registration: %w", err)
-		}
-		if message.Type != "registered" {
-			return registeredScriptMessage{}, errors.New("Automation script did not return its registration metadata")
-		}
-		return message, nil
+func parseRegisteredScript(payload string) (registeredScriptMessage, error) {
+	var message registeredScriptMessage
+	if payload == "" {
+		return message, errors.New("Automation script completed without registering metadata")
 	}
-	return registeredScriptMessage{}, errors.New("Automation script completed without registering metadata")
+	if err := json.Unmarshal([]byte(payload), &message); err != nil {
+		return registeredScriptMessage{}, fmt.Errorf("read Automation script registration: %w", err)
+	}
+	if message.Type != "registered" {
+		return registeredScriptMessage{}, errors.New("Automation script did not return its registration metadata")
+	}
+	return message, nil
 }
-
-func (s *Service) protocolPrefix() string { return "NNK_AUTOMATION:" + s.protocolToken + ":" }

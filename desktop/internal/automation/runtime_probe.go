@@ -11,6 +11,7 @@ import (
 const runtimeProbeTimeout = 10 * time.Second
 
 const runtimeProbeScript = `
+assert(io.stdin:read("*l") == "start", "Automation host did not start the runtime probe")
 assert(_VERSION == "Lua 5.1", "unexpected Lua language version")
 assert(jit and jit.version:match("^LuaJIT 2%.1"), "LuaJIT 2.1 is required")
 assert(type(table.pack) == "function" and type(table.unpack) == "function", "Lua 5.2 table compatibility is required")
@@ -37,7 +38,11 @@ func verifyRuntime(executable string) error {
 	stderr := newOutputBuffer(4096)
 	command.Stdout = stdout
 	command.Stderr = stderr
-	if err := runAutomationProcess(ctx, command); err != nil {
+	input, err := command.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err := runAutomationProcess(ctx, command, input); err != nil {
 		return fmt.Errorf("LuaJIT failed its observable 3.4.2 compatibility probe: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	if !strings.Contains(stdout.String(), "luajit-automation-profile-ok") {

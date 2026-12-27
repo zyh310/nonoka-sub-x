@@ -3,43 +3,40 @@
 package automation
 
 import (
-	"context"
-	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"syscall"
 )
 
+func prepareWorkerChannel(command *exec.Cmd) (workerChannel, error) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return workerChannel{}, fmt.Errorf("open Automation worker channel: %w", err)
+	}
+	command.Args = append(command.Args, fmt.Sprintf("/dev/fd/%d", 3+len(command.ExtraFiles)))
+	command.ExtraFiles = append(command.ExtraFiles, writer)
+	return workerChannel{
+		connect: func(<-chan struct{}) (io.ReadCloser, error) {
+			_ = writer.Close()
+			return reader, nil
+		},
+		close: func() {
+			_ = writer.Close()
+			_ = reader.Close()
+		},
+	}, nil
+}
+
 func configureAutomationProcess(command *exec.Cmd) {
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func runAutomationProcess(ctx context.Context, command *exec.Cmd) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := command.Start(); err != nil {
-		return err
-	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		terminateAutomationTree(command)
-		<-done
-		return ctx.Err()
-	}
-}
-
-func terminateAutomationTree(command *exec.Cmd) {
-	if command == nil || command.Process == nil {
-		return
-	}
-	err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-	if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
-		return
-	}
-	_ = command.Process.Kill()
+func automationProcessTree(command *exec.Cmd) (func(), error) {
+	return func() {
+		if err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL); err != nil {
+			_ = command.Process.Kill()
+		}
+	}, nil
 }

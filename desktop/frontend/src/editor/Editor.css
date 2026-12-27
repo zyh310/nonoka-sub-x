@@ -1,3 +1,5 @@
+@import "../ui/confirmation-dialog.css";
+
 /* Professional editor styles migrated from Nonoka Desktop and scoped to Nonoka X. */
 
 /* ── 双主题（与首页同一套）─────────
@@ -324,17 +326,6 @@ body.ctx-open .professional-editor .topbar {
 
 .professional-editor .btn:hover {
   border-color: var(--faint);
-}
-
-.professional-editor .btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-  font-weight: 600;
-}
-
-.professional-editor .btn.primary:hover {
-  filter: brightness(1.06);
 }
 
 .professional-editor .btn:disabled {
@@ -1126,34 +1117,6 @@ body.ctx-open .professional-editor .topbar {
 
 
 /* ── 弹窗 ──────────── */
-.professional-editor .modal {
-  position: fixed;
-  inset: 0;
-  z-index: 80;
-  background: var(--mask-bg);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.professional-editor .modal[hidden] {
-  display: none;
-}
-
-.professional-editor .modal .box {
-  position: relative;
-  width: min(760px, 92vw);
-  max-height: 88vh;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: var(--shadow-pop);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-}
-
 .professional-editor .modal .box .x-close {
   position: absolute;
   top: 8px;
@@ -1175,54 +1138,6 @@ body.ctx-open .professional-editor .topbar {
 .professional-editor .modal .box .x-close:hover {
   background: var(--raised);
   color: var(--text);
-}
-
-.professional-editor .modal .box h3 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.professional-editor .modal .hint {
-  font-size: 11.5px;
-  color: var(--faint);
-  line-height: 1.5;
-}
-
-/* 确认/输入这类短弹窗单独放宽：默认那套尺寸是给大弹窗（760px 宽）
-       调的，套在两三行字的确认框上就显得又小又挤。
-       这里的观感对齐 index.html 的 .modal.ask，两个页面的确认框不该一宽一窄。 */
-.professional-editor .modal .box.confirm {
-  width: min(480px, 92vw);
-  gap: 14px;
-  padding: 24px 26px 20px;
-  border-radius: 12px;
-}
-
-.professional-editor .modal .box.confirm h3 {
-  font-size: 15px;
-}
-
-.professional-editor .modal .box.confirm .hint {
-  font-size: 12.5px;
-  line-height: 1.65;
-  color: var(--mut);
-}
-
-.professional-editor .modal .box.confirm input {
-  padding: 8px 10px;
-  border-radius: 6px;
-}
-
-.professional-editor .modal .box.confirm .foot {
-  gap: 10px;
-  margin-top: 4px;
-}
-
-.professional-editor .modal .box.confirm .foot .btn {
-  padding: 8px 16px;
-  font-size: 13px;
-  border-radius: 6px;
 }
 
 .professional-editor .modal input {
@@ -1249,12 +1164,6 @@ body.ctx-open .professional-editor .topbar {
   padding: 8px 10px;
   white-space: pre;
   overflow: auto;
-}
-
-.professional-editor .modal .foot {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
 }
 
 /* ── 快捷键 ───── */

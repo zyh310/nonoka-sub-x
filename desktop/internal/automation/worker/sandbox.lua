@@ -4,13 +4,20 @@ local securityMode = arguments[7] or mode
 local entry = arguments[2]
 local scriptRoot = arguments[3]
 local runtimeRoot = arguments[4]
-local includeRoot = arguments[5]
+local userIncludeRoot = arguments[5]
 local inputPath = arguments[6]
+local bundledIncludeRoot = arguments[8]
 arg = nil
 
 local hostIO = io
+if hostIO.stdin:read("*l") ~= "start" then error("Automation host did not start the worker", 0) end
 local originalLoadFile = loadfile
-local protocolPrefix = "NNK_AUTOMATION:" .. tostring(arguments[8] or "") .. ":"
+local hostLoad = load
+local protocol
+if arguments[9] then
+  local protocolMode = arguments[9]:sub(1, 1) == "/" and "wb" or "r+b"
+  protocol = assert(hostIO.open(arguments[9], protocolMode))
+end
 
 local function jsonString(value)
   return '"' .. value:gsub('[%z\1-\31\\"]', function(character)
@@ -49,8 +56,8 @@ local function encodeJSON(value)
 end
 
 local function emitProtocolMessage(message)
-  hostIO.stdout:write(protocolPrefix, encodeJSON(message), "\n")
-  hostIO.stdout:flush()
+  assert(protocol:write(encodeJSON(message), "\n"))
+  assert(protocol:flush())
 end
 
 local function sandboxError(message)
@@ -90,116 +97,102 @@ local function normalizeIncludePath(path)
   return result
 end
 
+local scriptEnvironment = _G
+local trusted = securityMode == "trusted"
+if not trusted then
+  scriptEnvironment = {
+    _VERSION = _VERSION, assert = assert, error = error, ipairs = ipairs, next = next,
+    pairs = pairs, pcall = pcall, print = print, rawequal = rawequal, rawget = rawget,
+    rawset = rawset, select = select, setmetatable = setmetatable, tonumber = tonumber,
+    tostring = tostring, type = type, unpack = unpack, xpcall = xpcall,
+    os = { clock = os.clock, date = os.date, difftime = os.difftime, time = os.time },
+  }
+  scriptEnvironment._G = scriptEnvironment
+  for name, library in pairs({ table = table, math = math, string = string, coroutine = coroutine, bit = bit }) do
+    local copy = {}
+    for key, value in pairs(library) do copy[key] = value end
+    scriptEnvironment[name] = copy
+  end
+  -- Strings also resolve methods through the VM's string metatable.
+  string.dump = nil
+  scriptEnvironment.string.dump = nil
+  scriptEnvironment.getmetatable = function(value)
+    if type(value) == "table" then return getmetatable(value) end
+  end
+
+  -- Karaoke Templater compiles text expressions and gives them a custom
+  -- environment. Restrict this API to source chunks created by the script.
+  local compiled = setmetatable({}, { __mode = "k" })
+  scriptEnvironment.loadstring = function(source, name)
+    if type(source) ~= "string" then error("Lua source string expected", 2) end
+    local chunk, err = hostLoad(source, name, "t", scriptEnvironment)
+    if chunk then compiled[chunk] = true end
+    return chunk, err
+  end
+  scriptEnvironment.setfenv = function(chunk, environment)
+    if not compiled[chunk] then sandboxError("only script-compiled chunks may change environment") end
+    return setfenv(chunk, environment)
+  end
+end
+
 local function loadBundleFile(root, relative)
   local loadPath = relative
   if not loadPath:lower():match("%.lua$") then
     loadPath = loadPath .. ".lua"
   end
-  local file, err = originalLoadFile(join(root, loadPath))
-  if file then
-    return file
+  for _, name in ipairs({ loadPath, relative .. "/init.lua" }) do
+    local path = join(root, name)
+    local existing = hostIO.open(path, "rb")
+    if existing then
+      existing:close()
+      return originalLoadFile(path, "t", scriptEnvironment)
+    end
   end
-  local initFile, initError = originalLoadFile(join(root, relative .. "/init.lua"))
-  if initFile then
-    return initFile
-  end
-  return nil, err or initError
 end
 
-local function includeBundleFile(path)
-  local relative = normalizeIncludePath(path)
-  local file, err = loadBundleFile(scriptRoot, relative)
-  if not file then file, err = loadBundleFile(includeRoot, relative) end
-  if not file then file, err = loadBundleFile(runtimeRoot, relative) end
+local function resolveBundleFile(relative)
+  for _, root in ipairs({ scriptRoot, userIncludeRoot, bundledIncludeRoot, runtimeRoot }) do
+    local file, err = loadBundleFile(root, relative)
+    if file or err then return file, err end
+  end
+  return nil, "Automation Lua file not found: " .. relative
+end
+
+scriptEnvironment.include = function(path)
+  local file, err = resolveBundleFile(normalizeIncludePath(path))
   if not file then error(err, 2) end
   return file()
 end
 
-local chunk, loadError = originalLoadFile(join(scriptRoot, entry))
-if not chunk then
-  error(loadError, 0)
-end
-
-if securityMode == "trusted" then
-  include = includeBundleFile
+if trusted then
   package.path = table.concat({
     join(scriptRoot, "?.lua"),
     join(scriptRoot, "?/init.lua"),
-    join(includeRoot, "?.lua"),
-    join(includeRoot, "?/init.lua"),
+    join(userIncludeRoot, "?.lua"),
+    join(userIncludeRoot, "?/init.lua"),
+    join(bundledIncludeRoot, "?.lua"),
+    join(bundledIncludeRoot, "?/init.lua"),
     join(runtimeRoot, "?.lua"),
     join(runtimeRoot, "?/init.lua"),
   }, ";")
+  package.cpath = ""
 else
-  local originalOS = os
-  local originalRequire = require
-  local privatePackage = package
-  local privatePreload = privatePackage.preload
-  local privateLoaded = privatePackage.loaded
-  local moduleCache = {}
-
-  local function validModuleName(name)
-    return type(name) == "string"
-      and name ~= ""
-      and name:match("^[%w_%.%-]+$") ~= nil
-      and name:find("..", 1, true) == nil
-      and name:sub(1, 1) ~= "."
-      and name:sub(-1) ~= "."
-  end
-
-  privatePackage.path = ""
-  privatePackage.cpath = ""
-  privatePackage.loadlib = nil
-  privatePreload.io = nil
-  privatePreload.os = nil
-  privatePreload.debug = nil
-  privatePreload.package = nil
-  privatePreload.ffi = nil
-  privateLoaded.io = nil
-  privateLoaded.os = nil
-  privateLoaded.debug = nil
-  privateLoaded.package = nil
-  privateLoaded.ffi = nil
-  for index = #privatePackage.loaders, 2, -1 do
-    privatePackage.loaders[index] = nil
-  end
-  privatePackage.loaders[2] = function(name)
-    if not validModuleName(name) then
-      return "\n\tinvalid or unsafe module name"
+  local moduleCache, loading = {}, {}
+  scriptEnvironment.require = function(name)
+    if type(name) ~= "string" or name:match("^[%w_%.%-]+$") == nil
+      or name:find("..", 1, true) or name:sub(1, 1) == "." or name:sub(-1) == "." then
+      sandboxError("module name is invalid")
     end
-    local relative = name:gsub("%.", "/")
-    local file, err = loadBundleFile(scriptRoot, relative)
-    if file then return file end
-    file, err = loadBundleFile(includeRoot, relative)
-    if file then return file end
-    local runtimeFile = loadBundleFile(runtimeRoot, relative)
-    if runtimeFile then return runtimeFile end
-    return "\n\tmodule is outside the script and Automation runtime roots: " .. name .. " (" .. tostring(err) .. ")"
-  end
-
-  _G.io = nil
-  _G.os = {
-    clock = originalOS.clock,
-    date = originalOS.date,
-    difftime = originalOS.difftime,
-    time = originalOS.time,
-  }
-  _G.debug = nil
-  _G.ffi = nil
-  _G.package = nil
-  _G.loadfile = nil
-  _G.dofile = nil
-  _G.include = includeBundleFile
-  _G.require = function(name)
     if name == "ffi" or name == "io" or name == "os" or name == "debug" or name == "package" then
       sandboxError(name .. " library is disabled")
     end
-    if not validModuleName(name) then
-      sandboxError("module name is invalid")
-    end
-    local cached = moduleCache[name]
-    if cached ~= nil then return cached end
-    local ok, result = pcall(originalRequire, name)
+    if loading[name] then error("loop loading Automation module " .. name, 2) end
+    if moduleCache[name] ~= nil then return moduleCache[name] end
+    local file, err = resolveBundleFile((name:gsub("%.", "/")))
+    if not file then error(err, 2) end
+    loading[name] = true
+    local ok, result = pcall(file, name)
+    loading[name] = nil
     if not ok then error(result, 2) end
     if result == nil then result = true end
     moduleCache[name] = result
@@ -207,11 +200,14 @@ else
   end
 end
 
+local chunk, loadError = originalLoadFile(join(scriptRoot, entry), "t", scriptEnvironment)
+if not chunk then error(loadError, 0) end
+
 local registered = {}
 local scriptName = tostring(entry):gsub("^.*[/\\]", ""):gsub("%.[^%.]*$", "")
 local aegisub = { lua_automation_version = 4 }
 local nativeIpairs = ipairs
-ipairs = function(value)
+scriptEnvironment.ipairs = function(value)
   if type(value) ~= "userdata" then return nativeIpairs(value) end
   local index = 0
   return function()
@@ -220,21 +216,21 @@ ipairs = function(value)
     if item ~= nil then return index, item end
   end, value, 0
 end
-local activeMacroMode = mode == "macro"
 local dialogRequestID = 0
 local undoPoint = ""
 local macroInput = nil
-local validationQueryActive = false
+local macroPhase = "registration"
+local macroCancelled = false
 
 local function macroHostRequest(message, waitForReply)
-  if validationQueryActive and message.type ~= "textExtents" then
+  if macroPhase ~= "run" and not (macroPhase == "query" and message.type == "textExtents") then
     error("Automation validation cannot request host input or output", 2)
   end
   emitProtocolMessage(message)
   if not waitForReply then return nil end
   local responseLine = hostIO.stdin:read("*l")
   if not responseLine then error("Automation host closed the macro channel", 2) end
-  local loader, loadError = loadstring("return " .. responseLine, "=Automation host response")
+  local loader, loadError = hostLoad("return " .. responseLine, "=Automation host response", "t", {})
   if not loader then error(loadError, 2) end
   return loader()
 end
@@ -251,39 +247,84 @@ aegisub.progress = {
     return macroHostRequest({ type = "poll" }, true) == true
   end,
 }
-aegisub.debug = { out = function(...) macroHostRequest({ type = "log", message = string.format(...) }, false) end }
-aegisub.log = function(...) macroHostRequest({ type = "log", message = string.format(...) }, false) end
+local function emitLog(first, ...)
+  local message = tostring(first)
+  if select("#", ...) > 0 then message = string.format(message, ...) end
+  macroHostRequest({ type = "log", message = message }, false)
+end
+local function logMessage(first, ...)
+  -- Aegisub 3.4.2's default Automation trace level is 3.
+  if type(first) == "number" then
+    if first > 3 then return end
+    return emitLog(...)
+  end
+  return emitLog(first, ...)
+end
+aegisub.debug = { out = logMessage }
+aegisub.log = logMessage
 aegisub.gettext = function(value) return value end
-tr = aegisub.gettext
 aegisub.set_undo_point = function(value)
-  if validationQueryActive then error("Attempt to set an undo point in a context where it makes no sense to do so.", 2) end
+  if macroPhase ~= "run" then error("Attempt to set an undo point in a context where it makes no sense to do so.", 2) end
   undoPoint = tostring(value or "")
 end
-aegisub.cancel = function(message) error("__NNK_AUTOMATION_CANCELLED__: " .. tostring(message or ""), 0) end
-aegisub.dialog = { display = function(controls, buttons, title)
+aegisub.cancel = function(message)
+  if macroPhase ~= "run" then error("Automation can only cancel a running macro", 2) end
+  macroCancelled = true
+  error(tostring(message or ""), 0)
+end
+aegisub.dialog = { display = function(controls, buttons, buttonIds)
   dialogRequestID = dialogRequestID + 1
-  local defaultButtons = buttons == nil
+  local defaultButtons = buttons == nil or #buttons == 0
+  local title = type(buttonIds) == "string" and buttonIds or ""
+  local roles = type(buttonIds) == "table" and buttonIds or {}
+  local cancelButton = defaultButtons and "Cancel" or roles.cancel
+  if not defaultButtons and type(buttonIds) ~= "table" then
+    -- Existing scripts use a Cancel button without declaring its role.
+    for _, button in ipairs(buttons) do
+      if button:lower() == "cancel" then cancelButton = button; break end
+    end
+  end
+  for role, label in pairs(roles) do
+    local found = false
+    for _, button in ipairs(buttons or {}) do
+      if button == label then found = true; break end
+    end
+    if not found then error("Invalid button for id " .. tostring(role), 2) end
+  end
   local response = macroHostRequest({
-    type = "dialog", requestId = tostring(dialogRequestID), title = tostring(title or ""),
-    controls = controls or {}, buttons = buttons or { "OK", "Cancel" }, defaultButtons = defaultButtons,
+    type = "dialog", requestId = tostring(dialogRequestID), title = title,
+    controls = controls or {}, buttons = defaultButtons and { "OK", "Cancel" } or buttons,
+    defaultButtons = defaultButtons, escapeButton = roles.close or roles.no or cancelButton or "",
   }, true)
   if type(response) ~= "table" then error("Automation dialog response is invalid", 2) end
-  local pressed = tostring(response.button or "Cancel")
+  local pressed = tostring(response.button or "")
   local result = pressed
-  if pressed:lower() == "cancel" then
+  if pressed == "" or pressed == cancelButton then
     result = false
   elseif defaultButtons and pressed == "OK" then
     result = ""
   end
   return result, response.values or {}
 end }
-local function fileDialog(kind, options)
+local function fileDialog(kind, message, directory, filename, wildcard, multiple)
+  local options = message
+  if type(message) ~= "table" then
+    local filters = {}
+    if type(wildcard) == "string" then
+      for name, pattern in wildcard:gmatch("([^|]+)|([^|]+)") do
+        filters[#filters + 1] = { name = name, pattern = pattern }
+      end
+      if #filters == 0 and wildcard ~= "" then filters[1] = wildcard end
+    end
+    options = { title = message, directory = directory, filename = filename, filters = filters }
+    if kind == "fileOpen" then options.multiple = not not multiple end
+  end
   dialogRequestID = dialogRequestID + 1
   local response = macroHostRequest({ type = kind, requestId = tostring(dialogRequestID), options = options or {} }, true)
   return type(response) == "table" and response.values and response.values.path or nil
 end
-aegisub.dialog.open = function(options) return fileDialog("fileOpen", options) end
-aegisub.dialog.save = function(options) return fileDialog("fileSave", options) end
+aegisub.dialog.open = function(...) return fileDialog("fileOpen", ...) end
+aegisub.dialog.save = function(...) return fileDialog("fileSave", ...) end
 function aegisub.register_filter(name, description, priority, run)
   if type(name) ~= "string" or name == "" then error("filter name must be a non-empty string", 2) end
   if type(description) ~= "string" then error("filter description must be a string", 2) end
@@ -451,7 +492,8 @@ function aegisub.text_extents(style, text)
   return width, height, descent, extlead
 end
 
-_G.aegisub = aegisub
+scriptEnvironment.aegisub = aegisub
+scriptEnvironment.tr = aegisub.gettext
 chunk()
 
 if mode == "inspect" then
@@ -467,10 +509,10 @@ if mode == "inspect" then
   emitProtocolMessage({
     type = "registered",
     metadata = {
-      name = type(script_name) == "string" and script_name ~= "" and script_name or scriptName,
-      description = type(script_description) == "string" and script_description or "",
-      author = type(script_author) == "string" and script_author or "",
-      version = type(script_version) == "string" and script_version or "",
+      name = type(scriptEnvironment.script_name) == "string" and scriptEnvironment.script_name ~= "" and scriptEnvironment.script_name or scriptName,
+      description = type(scriptEnvironment.script_description) == "string" and scriptEnvironment.script_description or "",
+      author = type(scriptEnvironment.script_author) == "string" and scriptEnvironment.script_author or "",
+      version = type(scriptEnvironment.script_version) == "string" and scriptEnvironment.script_version or "",
     },
     macros = macros,
   })
@@ -516,6 +558,7 @@ elseif mode == "macro" then
     local function requireWritable()
       if readOnly then error("Attempt to modify subtitles in read-only feature context.", 3) end
     end
+    subsMeta.__metatable = "Automation subtitles"
     subsMeta.__len = function() return #lines end
     subsMeta.__index = function(_, key)
       if key == "n" then return #lines end
@@ -535,24 +578,52 @@ elseif mode == "macro" then
         return width, height
       end end
       if type(key) == "number" then return copyLine(lines[key]) end
-      if key == "append" then return function(first, second)
+      if key == "append" then return function(...)
         requireWritable()
-        local line = second == nil and first or second
-        if type(line) ~= "table" then error("subs.append expects a subtitle line", 2) end
-        lines[#lines + 1] = line
+        local rows = { ... }
+        if rows[1] == subtitles then table.remove(rows, 1) end
+        for _, row in ipairs(rows) do
+          if type(row) ~= "table" then error("subs.append expects subtitle lines", 2) end
+        end
+        for _, row in ipairs(rows) do
+          local position = #lines + 1
+          for index = #lines, 1, -1 do
+            if lines[index].class == row.class then position = index + 1; break end
+          end
+          table.insert(lines, position, copyLine(row))
+        end
       end end
-      if key == "insert" then return function(first, second, third)
+      if key == "insert" then return function(...)
         requireWritable()
-        local index, line = first, second
-        if type(first) == "userdata" then index, line = second, third end
-        if type(index) ~= "number" or type(line) ~= "table" then error("subs.insert expects an index and subtitle line", 2) end
-        table.insert(lines, math.max(1, math.min(#lines + 1, math.floor(index))), line)
+        local rows = { ... }
+        if rows[1] == subtitles then table.remove(rows, 1) end
+        local index = tonumber(table.remove(rows, 1))
+        if not index or index < 1 or index > #lines + 1 or index % 1 ~= 0 then error("subs.insert index is out of range", 2) end
+        if index == #lines + 1 then
+          subtitles.append(unpack(rows))
+          return
+        end
+        for _, row in ipairs(rows) do
+          if type(row) ~= "table" then error("subs.insert expects subtitle lines", 2) end
+        end
+        for offset, row in ipairs(rows) do table.insert(lines, index + offset - 1, copyLine(row)) end
       end end
-      if key == "delete" then return function(first, second)
+      if key == "delete" then return function(...)
         requireWritable()
-        local index = type(first) == "number" and first or second
-        if type(index) ~= "number" or index < 1 or index > #lines then error("subs.delete index is out of range", 2) end
-        table.remove(lines, index)
+        local indices = { ... }
+        if indices[1] == subtitles then table.remove(indices, 1) end
+        if #indices == 1 and type(indices[1]) == "table" then indices = indices[1] end
+        local seen, ordered = {}, {}
+        for _, value in pairs(indices) do
+          local index = tonumber(value)
+          if not index or index < 1 or index > #lines or index % 1 ~= 0 then error("subs.delete index is out of range", 2) end
+          if not seen[index] then
+            seen[index] = true
+            ordered[#ordered + 1] = index
+          end
+        end
+        table.sort(ordered, function(left, right) return left > right end)
+        for _, index in ipairs(ordered) do table.remove(lines, index) end
       end end
       if key == "deleterange" then return function(first, second, third)
         requireWritable()
@@ -565,22 +636,23 @@ elseif mode == "macro" then
     end
     subsMeta.__newindex = function(_, key, value)
       requireWritable()
-      if key == "n" then
-        if type(value) ~= "number" or value < 0 then error("subs.n must be a non-negative number", 2) end
-        while #lines > value do table.remove(lines) end
-        while #lines < value do lines[#lines + 1] = { class = "dialogue", text = "" } end
-      elseif type(key) == "number" then
+      if type(key) == "number" then
+        if key <= 0 and type(value) ~= "table" then error("subs expects a subtitle line", 2) end
         if key == 0 then
-          local replacement = copyLine(value)
-          lines[#lines + 1] = replacement
+          subtitles.append(value)
           return
         elseif key < 0 then
           local insertion = -key
           if insertion < 1 or insertion % 1 ~= 0 or insertion > #lines + 1 then error("subs index is out of range", 2) end
-          table.insert(lines, insertion, copyLine(value))
+          subtitles.insert(insertion, value)
           return
         end
-        if key % 1 ~= 0 or key > #lines + 1 then error("subs index is out of range", 2) end
+        if key % 1 ~= 0 or key > #lines then error("subs index is out of range", 2) end
+        if value == nil then
+          subtitles.delete(key)
+          return
+        end
+        if type(value) ~= "table" then error("subs expects a subtitle line", 2) end
         local previous = lines[key]
         local eventID = type(previous) == "table" and lineIDs[previous] or nil
         local replacement = copyLine(value)
@@ -598,26 +670,27 @@ elseif mode == "macro" then
   local selection = macroInput.selection or {}
   local active = macroInput.active or 0
   local selectedLineIDs = {}
-  for index, selectedIndex in ipairs(selection) do
+    for index, selectedIndex in ipairs(selection) do
     local selectedLine = type(selectedIndex) == "number" and lines[selectedIndex] or nil
     selectedLineIDs[index] = type(selectedLine) == "table" and lineIDs[selectedLine] or nil
   end
   local activeLine = type(active) == "number" and lines[active] or nil
   local activeLineID = type(activeLine) == "table" and lineIDs[activeLine] or nil
+  local function runQuery(callback)
+    local copied = {}
+    for index, selectedIndex in ipairs(selection) do copied[index] = selectedIndex end
+    local callbackActive = active ~= 0 and active or nil
+    macroPhase = "query"
+    local ok, result, help = pcall(callback, querySubtitles, copied, callbackActive)
+    macroPhase = "registration"
+    return ok, result, help
+  end
   if macroInput.checkActive == true or macroInput.checkValidation == true then
     local output = {}
-    local callbackActive = macroInput.active
-    local function copySelection()
-      local copied = {}
-      for index, selectedIndex in ipairs(selection) do copied[index] = selectedIndex end
-      return copied
-    end
     if macroInput.checkValidation == true then
       local valid, help = true, ""
       if selectedMacro.validate then
-        validationQueryActive = true
-        local ok, result, validationHelp = pcall(selectedMacro.validate, querySubtitles, copySelection(), callbackActive)
-        validationQueryActive = false
+        local ok, result, validationHelp = runQuery(selectedMacro.validate)
         valid = ok and not not result
         if not ok then help = tostring(result)
         else help = tostring(validationHelp or "") end
@@ -628,9 +701,7 @@ elseif mode == "macro" then
     if macroInput.checkActive == true then
       local isActive = false
       if selectedMacro.active then
-        validationQueryActive = true
-        local ok, result = pcall(selectedMacro.active, querySubtitles, copySelection(), callbackActive)
-        validationQueryActive = false
+        local ok, result = runQuery(selectedMacro.active)
         isActive = ok and not not result
       end
       output.macroActive = isActive
@@ -638,13 +709,23 @@ elseif mode == "macro" then
     emitProtocolMessage({ type = "result", output = output })
   else
     if selectedMacro.validate then
-      local valid, help = selectedMacro.validate(subtitles, selection, active)
-      if not valid then error("Automation macro validation failed: " .. tostring(help or ""), 0) end
+      local ok, valid, help = runQuery(selectedMacro.validate)
+      if not ok or not valid then
+        error("Automation macro validation failed: " .. tostring((ok and help or valid) or ""), 0)
+      end
     end
-    local returnedSelection, returnedActive = selectedMacro.run(subtitles, selection, active)
+    macroPhase = "run"
+    local ok, returnedSelection, returnedActive = pcall(selectedMacro.run, subtitles, selection, active)
+    macroPhase = "registration"
+    if macroCancelled then
+      emitProtocolMessage({ type = "cancelled" })
+      return
+    end
+    if not ok then error(returnedSelection, 0) end
     if type(returnedSelection) ~= "table" then
       returnedSelection = {}
-      for _, selectedID in ipairs(selectedLineIDs) do
+      for index = 1, #selection do
+        local selectedID = selectedLineIDs[index]
         if selectedID ~= nil then
           for index, line in ipairs(lines) do
             if lineIDs[line] == selectedID then returnedSelection[#returnedSelection + 1] = index; break end
@@ -664,7 +745,9 @@ elseif mode == "macro" then
     for index, line in ipairs(lines) do
       if type(line) ~= "table" then error("Automation macro returned an invalid subtitle line", 0) end
       local resultLine = {}
-      for key, value in pairs(line) do resultLine[key] = value end
+      for key, value in pairs(line) do
+        if key ~= "_nnk_id" then resultLine[key] = value end
+      end
       if lineIDs[line] ~= nil then resultLine._nnk_id = lineIDs[line] end
       outputLines[index] = resultLine
     end

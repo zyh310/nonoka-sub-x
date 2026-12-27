@@ -3,6 +3,7 @@
 const unavailable = () => { throw new Error("Wails runtime is not available under node --test"); };
 
 export const Call = { ByID: unavailable, ByName: unavailable };
+export const Dialogs = { OpenFile: unavailable, SaveFile: unavailable };
 export const Create = {
   Any: (value) => value,
   ByteSlice: (value) => value,

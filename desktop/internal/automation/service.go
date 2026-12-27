@@ -2,8 +2,6 @@ package automation
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -32,10 +30,10 @@ type Config struct {
 	RuntimeDirectory    string
 	AutomationDirectory string
 	EventEmitter        func(name string, payload any)
+	ConfirmTrust        func(context.Context, ScriptInfo) (bool, error)
 }
 
-// ScriptInfo is the identity of one exact script bundle. Editing any Lua file
-// beside the entry script produces a new ID and requires a fresh trust grant.
+// ScriptInfo identifies the entry script and its staged Lua dependencies.
 type ScriptInfo struct {
 	ID          string      `json:"id"`
 	Name        string      `json:"name"`
@@ -79,22 +77,26 @@ type Service struct {
 	runtimeDirectory string
 	dataDirectory    string
 	bundledAutoload  string
-	includeRoots     []string
+	bundledInclude   string
+	userInclude      string
 	eventEmitter     func(name string, payload any)
-	protocolToken    string
+	confirmTrust     func(context.Context, ScriptInfo) (bool, error)
 	trust            *trustStore
 
 	mu                  sync.Mutex
-	active              map[string]map[uint64]*activeRun
+	trustPrompt         sync.Mutex
 	activeByID          map[string]*activeRun
+	reservedMacroRuns   map[string]struct{}
 	scripts             map[string]ScriptInfo
 	nextRun             uint64
 	shuttingDown        bool
+	editorInactive      bool
 	probeMu             sync.Mutex
 	runtimeVerifiedPath string
 }
 
 type activeRun struct {
+	scriptID   string
 	entryPath  string
 	frontendID string
 	macroTitle string
@@ -122,17 +124,15 @@ func NewService(config Config) (*Service, error) {
 	if err := os.MkdirAll(userAutoloadDirectory, 0o700); err != nil {
 		return nil, fmt.Errorf("create Automation autoload directory: %w", err)
 	}
-	includeRoots := []string{}
-	bundledAutoload := ""
+	var bundledAutoload, bundledInclude string
 	if root := strings.TrimSpace(config.AutomationDirectory); root != "" {
 		resolved, resolveErr := filepath.Abs(root)
 		if resolveErr != nil {
 			return nil, fmt.Errorf("resolve bundled Automation directory: %w", resolveErr)
 		}
-		includeRoots = append(includeRoots, filepath.Join(resolved, "include"))
+		bundledInclude = filepath.Join(resolved, "include")
 		bundledAutoload = filepath.Join(resolved, "autoload")
 	}
-	includeRoots = append(includeRoots, userIncludeDirectory)
 	runtimeDirectory := strings.TrimSpace(config.RuntimeDirectory)
 	if runtimeDirectory != "" {
 		runtimeDirectory, err = filepath.Abs(runtimeDirectory)
@@ -144,28 +144,25 @@ func NewService(config Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	protocolRandom := make([]byte, 24)
-	if _, err := rand.Read(protocolRandom); err != nil {
-		return nil, fmt.Errorf("initialize Automation protocol: %w", err)
-	}
 	return &Service{
-		runtimeDirectory: runtimeDirectory,
-		ensureResources:  config.EnsureResources,
-		dataDirectory:    dataDirectory,
-		bundledAutoload:  bundledAutoload,
-		includeRoots:     includeRoots,
-		eventEmitter:     config.EventEmitter,
-		protocolToken:    hex.EncodeToString(protocolRandom),
-		trust:            trust,
-		active:           make(map[string]map[uint64]*activeRun),
-		activeByID:       make(map[string]*activeRun),
-		scripts:          make(map[string]ScriptInfo),
+		runtimeDirectory:  runtimeDirectory,
+		ensureResources:   config.EnsureResources,
+		dataDirectory:     dataDirectory,
+		bundledAutoload:   bundledAutoload,
+		bundledInclude:    bundledInclude,
+		userInclude:       userIncludeDirectory,
+		eventEmitter:      config.EventEmitter,
+		confirmTrust:      config.ConfirmTrust,
+		trust:             trust,
+		activeByID:        make(map[string]*activeRun),
+		reservedMacroRuns: make(map[string]struct{}),
+		scripts:           make(map[string]ScriptInfo),
 	}, nil
 }
 
 // InspectScript validates an explicit .lua file without executing it.
 func (s *Service) InspectScript(path string) (ScriptInfo, error) {
-	bundle, err := readScriptBundle(path)
+	bundle, err := s.readScriptBundle(path)
 	if err != nil {
 		return ScriptInfo{}, err
 	}
@@ -179,60 +176,101 @@ func (s *Service) InspectScript(path string) (ScriptInfo, error) {
 // RunScript starts one fresh Lua state in one child process. Scripts are
 // sandboxed until a user grants trust for this exact bundle through GrantTrust.
 func (s *Service) RunScript(path string) (RunResult, error) {
-	bundle, err := readScriptBundle(path)
+	bundle, err := s.readScriptBundle(path)
 	if err != nil {
 		return RunResult{}, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, runID, trusted, err := s.registerRun(bundle, "", cancel)
+	run, err := s.registerRun("", "", cancel, false)
 	if err != nil {
 		return RunResult{}, err
 	}
-	defer s.finishRun(bundle.id, runID)
+	defer s.finishRun(run)
 
-	return s.runBundle(ctx, bundle, trusted)
+	return s.runBundle(ctx, bundle, s.bindRunBundle(run, bundle))
 }
 
 // registerRun gives every child process the same shutdown/revocation lifecycle,
 // including registration-only inspections that do not publish a macro result.
-func (s *Service) registerRun(bundle *scriptBundle, frontendID string, cancel context.CancelFunc) (*activeRun, uint64, bool, error) {
+func (s *Service) registerRun(frontendID, macroTitle string, cancel context.CancelFunc, reserved bool) (*activeRun, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.shuttingDown {
-		return nil, 0, false, errors.New("Automation service is shutting down")
+		return nil, errors.New("Automation service is shutting down")
+	}
+	if s.editorInactive {
+		return nil, errors.New("Automation requires an open editor")
+	}
+	if reserved {
+		if _, exists := s.reservedMacroRuns[frontendID]; !exists {
+			return nil, context.Canceled
+		}
+		delete(s.reservedMacroRuns, frontendID)
 	}
 	s.nextRun++
-	runID := s.nextRun
 	if frontendID == "" {
-		frontendID = fmt.Sprintf("run-%d", runID)
+		frontendID = fmt.Sprintf("run-%d", s.nextRun)
 	}
 	if s.activeByID[frontendID] != nil {
-		return nil, 0, false, errors.New("Automation run ID is already active")
-	}
-	if s.active[bundle.id] == nil {
-		s.active[bundle.id] = make(map[uint64]*activeRun)
+		return nil, errors.New("Automation run ID is already active")
 	}
 	run := &activeRun{
-		entryPath: bundle.entryPath, frontendID: frontendID, cancel: cancel,
+		frontendID: frontendID, macroTitle: macroTitle, cancel: cancel,
 		done: make(chan struct{}), dialogs: make(map[string]chan DialogResponse),
 	}
-	s.active[bundle.id][runID] = run
 	s.activeByID[frontendID] = run
-	return run, runID, s.trust.contains(bundle.id), nil
+	return run, nil
 }
 
-// GrantTrust gives full process, file, and FFI access to one exact script
-// bundle. A user interface must call this only after an explicit per-script
-// confirmation; any edit to the Lua bundle changes its identity.
-func (s *Service) GrantTrust(path string) (ScriptInfo, error) {
-	bundle, err := readScriptBundle(path)
+func (s *Service) bindRunBundle(run *activeRun, bundle *scriptBundle) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run.scriptID = bundle.id
+	run.entryPath = bundle.entryPath
+	return s.trust.contains(bundle.id)
+}
+
+// GrantTrust requests desktop confirmation for the snapshot selected by the
+// user. The renderer can request the prompt but cannot grant the permission.
+func (s *Service) GrantTrust(ctx context.Context, path, expectedID string) (ScriptInfo, error) {
+	if s.confirmTrust == nil {
+		return ScriptInfo{}, errors.New("Automation trust confirmation is unavailable")
+	}
+	if !s.trustPrompt.TryLock() {
+		return ScriptInfo{}, errors.New("An Automation trust confirmation is already open")
+	}
+	defer s.trustPrompt.Unlock()
+	bundle, err := s.readScriptBundle(path)
 	if err != nil {
 		return ScriptInfo{}, err
 	}
+	if bundle.id != expectedID {
+		return ScriptInfo{}, errors.New("Automation script or dependencies changed; reload the script before granting trust")
+	}
 	info := scriptInfo(bundle)
+	confirmed, err := s.confirmTrust(ctx, info)
+	if err != nil || !confirmed {
+		return info, err
+	}
+	current, err := s.readScriptBundle(path)
+	if err != nil {
+		return ScriptInfo{}, err
+	}
+	if current.id != bundle.id {
+		return ScriptInfo{}, errors.New("Automation script or dependencies changed during confirmation; reload the script before granting trust")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return ScriptInfo{}, err
+	}
+	if s.shuttingDown {
+		return ScriptInfo{}, errors.New("Automation service is shutting down")
+	}
+	if s.editorInactive {
+		return ScriptInfo{}, errors.New("Automation requires an open editor")
+	}
 	if err := s.trust.grant(info); err != nil {
 		return ScriptInfo{}, err
 	}
@@ -254,12 +292,10 @@ func (s *Service) RevokeTrust(scriptID string) error {
 		return err
 	}
 	var active []*activeRun
-	for activeID, runs := range s.active {
-		for _, run := range runs {
-			if activeID == scriptID || (hasGrant && sameScriptPath(run.entryPath, record.Path)) {
-				run.cancel()
-				active = append(active, run)
-			}
+	for _, run := range s.activeByID {
+		if run.scriptID == scriptID || (hasGrant && sameScriptPath(run.entryPath, record.Path)) {
+			run.cancel()
+			active = append(active, run)
 		}
 	}
 	for path, info := range s.scripts {
@@ -281,7 +317,7 @@ func (s *Service) TrustedScripts() []ScriptInfo {
 	result := make([]ScriptInfo, 0, len(records))
 	for _, record := range records {
 		info := ScriptInfo{ID: record.ID, Name: record.Name, Path: record.Path}
-		if current, err := readScriptBundle(record.Path); err == nil {
+		if current, err := s.readScriptBundle(record.Path); err == nil {
 			info.Trusted = current.id == record.ID
 		}
 		result = append(result, info)
@@ -295,29 +331,39 @@ func (s *Service) TrustedScripts() []ScriptInfo {
 func (s *Service) StopAll() error {
 	s.mu.Lock()
 	s.shuttingDown = true
-	var active []*activeRun
-	for _, runs := range s.active {
-		for _, run := range runs {
-			run.cancel()
-			active = append(active, run)
-		}
-	}
+	active := s.cancelActiveRunsLocked()
 	s.mu.Unlock()
 	return waitForRuns(active)
 }
 
-func (s *Service) finishRun(scriptID string, runID uint64) {
+// SetEditorActive ties Automation's children to the desktop editor lifetime.
+// The next editor may use the same service and trust store.
+func SetEditorActive(s *Service, active bool) error {
+	s.mu.Lock()
+	s.editorInactive = !active
+	var running []*activeRun
+	if !active {
+		running = s.cancelActiveRunsLocked()
+	}
+	s.mu.Unlock()
+	return waitForRuns(running)
+}
+
+func (s *Service) cancelActiveRunsLocked() []*activeRun {
+	clear(s.reservedMacroRuns)
+	var active []*activeRun
+	for _, run := range s.activeByID {
+		run.cancel()
+		active = append(active, run)
+	}
+	return active
+}
+
+func (s *Service) finishRun(run *activeRun) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	runs := s.active[scriptID]
-	if run := runs[runID]; run != nil {
-		close(run.done)
-		delete(s.activeByID, run.frontendID)
-	}
-	delete(runs, runID)
-	if len(runs) == 0 {
-		delete(s.active, scriptID)
-	}
+	delete(s.activeByID, run.frontendID)
+	close(run.done)
 }
 
 func scriptInfo(bundle *scriptBundle) ScriptInfo {
@@ -325,23 +371,22 @@ func scriptInfo(bundle *scriptBundle) ScriptInfo {
 }
 
 func waitForRuns(active []*activeRun) error {
-	var failures []error
+	if len(active) == 0 {
+		return nil
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	for _, run := range active {
 		select {
 		case <-run.done:
-		case <-time.After(5 * time.Second):
-			failures = append(failures, errors.New("Automation process did not stop after cancellation"))
+		case <-timer.C:
+			return errors.New("Automation process did not stop after cancellation")
 		}
 	}
-	return errors.Join(failures...)
+	return nil
 }
 
 func (s *Service) runtimeExecutable() (string, error) {
-	if s.ensureResources != nil {
-		if err := s.ensureResources(); err != nil {
-			return "", err
-		}
-	}
 	if s.runtimeDirectory == "" {
 		return "", ErrRuntimeUnavailable
 	}
@@ -369,12 +414,8 @@ func (s *Service) runtimeExecutable() (string, error) {
 }
 
 func (s *Service) runBundle(ctx context.Context, bundle *scriptBundle, trusted bool) (RunResult, error) {
-	return s.runBundleMode(ctx, bundle, trusted, "script")
-}
-
-func (s *Service) runBundleMode(ctx context.Context, bundle *scriptBundle, trusted bool, mode string) (RunResult, error) {
 	result := RunResult{ScriptID: bundle.id, Trusted: trusted, ExitCode: -1}
-	command, _, cleanup, err := s.prepareAutomationCommand(bundle, trusted, mode, nil)
+	command, cleanup, err := s.prepareAutomationCommand(bundle, trusted, "script", nil)
 	if err != nil {
 		return result, err
 	}
@@ -383,7 +424,11 @@ func (s *Service) runBundleMode(ctx context.Context, bundle *scriptBundle, trust
 	stderr := newOutputBuffer(maxScriptOutputBytes)
 	command.Stdout = stdout
 	command.Stderr = stderr
-	commandErr := runAutomationProcess(ctx, command)
+	input, err := command.StdinPipe()
+	if err != nil {
+		return result, err
+	}
+	commandErr := runAutomationProcess(ctx, command, input)
 	result.Stdout = stdout.String()
 	result.Stderr = stderr.String()
 	if commandErr == nil {
@@ -400,36 +445,39 @@ func (s *Service) runBundleMode(ctx context.Context, bundle *scriptBundle, trust
 	return result, fmt.Errorf("run Lua Automation script: %w: %s", commandErr, strings.TrimSpace(result.Stderr))
 }
 
-func (s *Service) prepareAutomationCommand(bundle *scriptBundle, trusted bool, mode string, input any) (*exec.Cmd, string, func(), error) {
+func (s *Service) prepareAutomationCommand(bundle *scriptBundle, trusted bool, mode string, input any) (*exec.Cmd, func(), error) {
 	executable, err := s.runtimeExecutable()
 	if err != nil {
-		return nil, "", func() {}, err
+		return nil, nil, err
 	}
 	workDirectory, err := os.MkdirTemp("", "nonoka-automation-")
 	if err != nil {
-		return nil, "", func() {}, fmt.Errorf("create automation run directory: %w", err)
+		return nil, nil, fmt.Errorf("create automation run directory: %w", err)
 	}
 	cleanup := func() { _ = os.RemoveAll(workDirectory) }
 	_ = os.Chmod(workDirectory, 0o700)
-	if err := bundle.writeTo(filepath.Join(workDirectory, "scripts")); err != nil {
+	if err := bundle.files.writeTo(filepath.Join(workDirectory, "scripts")); err != nil {
 		cleanup()
-		return nil, "", func() {}, fmt.Errorf("stage automation script bundle: %w", err)
+		return nil, nil, fmt.Errorf("stage automation script bundle: %w", err)
 	}
-	if err := copyLuaTree(filepath.Join(s.runtimeDirectory, "jit"), filepath.Join(workDirectory, "runtime", "jit")); err != nil && !os.IsNotExist(err) {
+	if err := bundle.runtime.writeTo(filepath.Join(workDirectory, "runtime", "jit")); err != nil {
 		cleanup()
-		return nil, "", func() {}, fmt.Errorf("stage trusted LuaJIT modules: %w", err)
+		return nil, nil, fmt.Errorf("stage trusted LuaJIT modules: %w", err)
 	}
-	includeRoot := filepath.Join(workDirectory, "include")
-	for _, root := range s.includeRoots {
-		if err := copyLuaTree(root, includeRoot); err != nil && !os.IsNotExist(err) {
-			cleanup()
-			return nil, "", func() {}, fmt.Errorf("stage Automation include files: %w", err)
-		}
+	userInclude := filepath.Join(workDirectory, "user-include")
+	if err := bundle.userInclude.writeTo(userInclude); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("stage user Automation includes: %w", err)
+	}
+	bundledInclude := filepath.Join(workDirectory, "bundled-include")
+	if err := bundle.bundledInclude.writeTo(bundledInclude); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("stage bundled Automation includes: %w", err)
 	}
 	workerPath := filepath.Join(workDirectory, "sandbox.lua")
 	if err := os.WriteFile(workerPath, sandboxWorker, 0o600); err != nil {
 		cleanup()
-		return nil, "", func() {}, fmt.Errorf("write automation worker: %w", err)
+		return nil, nil, fmt.Errorf("write automation worker: %w", err)
 	}
 	inputPath := ""
 	if input != nil {
@@ -437,11 +485,11 @@ func (s *Service) prepareAutomationCommand(bundle *scriptBundle, trusted bool, m
 		inputSource, encodeErr := luaInputSource(input)
 		if encodeErr != nil {
 			cleanup()
-			return nil, "", func() {}, encodeErr
+			return nil, nil, encodeErr
 		}
 		if err := os.WriteFile(inputPath, inputSource, 0o600); err != nil {
 			cleanup()
-			return nil, "", func() {}, fmt.Errorf("write Automation macro input: %w", err)
+			return nil, nil, fmt.Errorf("write Automation macro input: %w", err)
 		}
 	}
 	if mode == "script" {
@@ -455,7 +503,7 @@ func (s *Service) prepareAutomationCommand(bundle *scriptBundle, trusted bool, m
 		filepath.ToSlash(bundle.entryRelative),
 		filepath.ToSlash(filepath.Join(workDirectory, "scripts")),
 		filepath.ToSlash(filepath.Join(workDirectory, "runtime")),
-		filepath.ToSlash(includeRoot),
+		filepath.ToSlash(userInclude),
 	}
 	if inputPath != "" {
 		args = append(args, filepath.ToSlash(inputPath))
@@ -467,14 +515,14 @@ func (s *Service) prepareAutomationCommand(bundle *scriptBundle, trusted bool, m
 	} else {
 		args = append(args, "sandbox")
 	}
-	args = append(args, s.protocolToken)
+	args = append(args, filepath.ToSlash(bundledInclude))
 	command := exec.Command(executable, args...)
 	command.Dir = workDirectory
 	if trusted {
 		command.Dir = filepath.Dir(bundle.entryPath)
 	}
 	configureAutomationProcess(command)
-	return command, workDirectory, cleanup, nil
+	return command, cleanup, nil
 }
 
 type outputBuffer struct {

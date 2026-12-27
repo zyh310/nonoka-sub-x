@@ -110,7 +110,7 @@ export function AegTopBar() {
     void Promise.all(checks.map(async ({ script, macro }) => {
       try {
         return { scriptID: script.id, macroName: macro.name,
-          state: await automationAPI.macroMenuState(script.path, macro.name, input,
+          state: await automationAPI.macroMenuState(script, macro.name, input,
             macro.hasActive, macro.hasValidation) };
       } catch {
         return { scriptID: script.id, macroName: macro.name,

@@ -12,8 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const maxMacroPayloadBytes = 16 << 20
@@ -22,6 +22,7 @@ var ErrMacroCanceled = errors.New("Automation macro was cancelled")
 
 type RunMacroRequest struct {
 	RunID           string `json:"runId"`
+	ScriptID        string `json:"scriptId"`
 	Path            string `json:"path"`
 	MacroName       string `json:"macroName"`
 	InputJSON       string `json:"inputJson"`
@@ -47,6 +48,7 @@ type DialogEvent struct {
 	Controls       []map[string]any `json:"controls"`
 	Buttons        []string         `json:"buttons"`
 	DefaultButtons bool             `json:"defaultButtons"`
+	EscapeButton   string           `json:"escapeButton"`
 	Options        map[string]any   `json:"options"`
 }
 
@@ -83,6 +85,7 @@ type macroProtocolMessage struct {
 	Controls       []map[string]any `json:"controls"`
 	Buttons        []string         `json:"buttons"`
 	DefaultButtons bool             `json:"defaultButtons"`
+	EscapeButton   string           `json:"escapeButton"`
 	Options        map[string]any   `json:"options"`
 	Kind           string           `json:"kind"`
 	Value          float64          `json:"value"`
@@ -92,56 +95,85 @@ type macroProtocolMessage struct {
 	Output         json.RawMessage  `json:"output"`
 }
 
+func validMacroRunID(runID string) bool {
+	return strings.TrimSpace(runID) != "" && len(runID) <= 128 && !strings.ContainsAny(runID, "\r\n\x00")
+}
+
+// ReserveMacroRun lets Stop cancel a run even while its subtitle input is
+// still being delivered to the host.
+func (s *Service) ReserveMacroRun(runID string) error {
+	if !validMacroRunID(runID) {
+		return errors.New("Automation macro run ID is invalid")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shuttingDown || s.editorInactive {
+		return errors.New("Automation requires an open editor")
+	}
+	if _, exists := s.reservedMacroRuns[runID]; exists || s.activeByID[runID] != nil {
+		return errors.New("Automation run ID is already active")
+	}
+	if len(s.reservedMacroRuns) >= 64 {
+		return errors.New("Too many pending Automation macro runs")
+	}
+	s.reservedMacroRuns[runID] = struct{}{}
+	return nil
+}
+
 // RunMacro executes one registered macro in an isolated Lua process. The
 // returned ASS candidate is kept separate from the live editor until the
 // caller accepts the complete result.
-func (s *Service) RunMacro(request RunMacroRequest) (MacroRunResult, error) {
+func (s *Service) RunMacro(parent context.Context, request RunMacroRequest) (MacroRunResult, error) {
 	result := MacroRunResult{RunID: request.RunID, ExitCode: -1}
-	if strings.TrimSpace(request.RunID) == "" || len(request.RunID) > 128 || strings.ContainsAny(request.RunID, "\r\n\x00") {
+	if !validMacroRunID(request.RunID) {
 		return result, errors.New("Automation macro run ID is invalid")
 	}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	query := request.CheckActive || request.CheckValidation
+	if query {
+		ctx, cancel = context.WithTimeout(parent, 2*time.Second)
+	} else {
+		ctx, cancel = context.WithCancel(parent)
+	}
+	defer cancel()
+	run, err := s.registerRun(request.RunID, request.MacroName, cancel, !query)
+	if err != nil {
+		return result, err
+	}
+	defer s.finishRun(run)
 	if strings.TrimSpace(request.MacroName) == "" {
 		return result, errors.New("Automation macro name is required")
 	}
 	if len(request.InputJSON) == 0 || len(request.InputJSON) > maxMacroPayloadBytes {
 		return result, errors.New("Automation macro input is empty or exceeds the size limit")
 	}
+
 	var input any
 	decoder := json.NewDecoder(strings.NewReader(request.InputJSON))
 	decoder.UseNumber()
 	if err := decoder.Decode(&input); err != nil {
 		return result, fmt.Errorf("read Automation macro input: %w", err)
 	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return result, errors.New("Automation macro input must contain one JSON object")
+	}
 	inputObject, ok := input.(map[string]any)
 	if !ok {
 		return result, errors.New("Automation macro input must be a JSON object")
 	}
 	inputObject["macroName"] = request.MacroName
-	if request.CheckActive {
-		inputObject["checkActive"] = true
-	}
-	if request.CheckValidation {
-		inputObject["checkValidation"] = true
-	}
-	bundle, err := readScriptBundle(request.Path)
+	inputObject["checkActive"] = request.CheckActive
+	inputObject["checkValidation"] = request.CheckValidation
+	bundle, err := s.readScriptBundle(request.Path)
 	if err != nil {
 		return result, err
 	}
 	result.ScriptID = bundle.id
-	var ctx context.Context
-	var cancel context.CancelFunc
-	if request.CheckActive || request.CheckValidation {
-		ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
-	} else {
-		ctx, cancel = context.WithCancel(context.Background())
+	if request.ScriptID != bundle.id {
+		return result, errors.New("Automation script or dependencies changed; reload the script before running a macro")
 	}
-	run, internalRunID, trusted, err := s.registerRun(bundle, request.RunID, cancel)
-	if err != nil {
-		cancel()
-		return result, err
-	}
-	defer s.finishRun(bundle.id, internalRunID)
-	defer cancel()
+	trusted := s.bindRunBundle(run, bundle)
 	result.Trusted = trusted
 
 	loaded, exists := s.scriptAtPath(bundle.entryPath)
@@ -158,14 +190,16 @@ func (s *Service) RunMacro(request RunMacroRequest) (MacroRunResult, error) {
 	if !foundMacro {
 		return result, fmt.Errorf("Automation macro %q is not registered", request.MacroName)
 	}
-	run.macroTitle = request.MacroName
-
-	command, _, cleanup, err := s.prepareAutomationCommand(bundle, trusted, "macro", input)
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	command, cleanup, err := s.prepareAutomationCommand(bundle, trusted, "macro", input)
 	if err != nil {
 		return result, err
 	}
 	defer cleanup()
-	result.OutputJSON, result.Stdout, result.Stderr, result.ExitCode, err = s.runMacroProcess(ctx, command, run, request.MacroName)
+	result.OutputJSON, result.Stdout, result.Stderr, result.ExitCode, err = s.runWorkerProtocol(ctx, command, run,
+		"result", query)
 	if err != nil {
 		return result, err
 	}
@@ -200,7 +234,12 @@ func (s *Service) RespondMacroDialog(runID, requestID string, response DialogRes
 func (s *Service) CancelMacro(runID string) error {
 	s.mu.Lock()
 	run := s.activeByID[runID]
+	_, reserved := s.reservedMacroRuns[runID]
+	delete(s.reservedMacroRuns, runID)
 	s.mu.Unlock()
+	if reserved {
+		return nil
+	}
 	if run == nil {
 		return errors.New("Automation macro run is no longer active")
 	}
@@ -208,72 +247,85 @@ func (s *Service) CancelMacro(runID string) error {
 	return nil
 }
 
-func (s *Service) runMacroProcess(ctx context.Context, command *exec.Cmd, run *activeRun, macroName string) (string, string, string, int, error) {
-	if err := ctx.Err(); err != nil {
-		return "", "", "", -1, err
-	}
+func (s *Service) runWorkerProtocol(ctx context.Context, command *exec.Cmd, run *activeRun, finalType string, query bool) (string, string, string, int, error) {
+	processCtx, cancelProcess := context.WithCancel(ctx)
+	defer cancelProcess()
 	stdin, err := command.StdinPipe()
 	if err != nil {
 		return "", "", "", -1, err
 	}
-	stdout, err := command.StdoutPipe()
+	defer stdin.Close()
+	channel, err := prepareWorkerChannel(command)
 	if err != nil {
 		return "", "", "", -1, err
 	}
+	defer channel.close()
+	stdout := newOutputBuffer(maxScriptOutputBytes)
 	stderr := newOutputBuffer(maxScriptOutputBytes)
+	command.Stdout = stdout
 	command.Stderr = stderr
-	if err := command.Start(); err != nil {
-		return "", "", stderr.String(), -1, err
+	process, err := startAutomationProcess(processCtx, command, stdin)
+	if err != nil {
+		return "", stdout.String(), stderr.String(), -1, err
 	}
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- command.Wait() }()
-	interruptDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			terminateAutomationTree(command)
-		case <-interruptDone:
+	stream, err := channel.connect(process.done)
+	if err != nil {
+		cancelProcess()
+		_ = process.wait()
+		if ctx.Err() != nil {
+			return "", stdout.String(), stderr.String(), -1, ctx.Err()
 		}
-	}()
-	var interruptClose sync.Once
-	stopProcess := func() {
-		terminateAutomationTree(command)
-		<-waitDone
-		interruptClose.Do(func() { close(interruptDone) })
+		return "", stdout.String(), stderr.String(), -1, fmt.Errorf("connect to Automation worker: %w: %s", err, stderr.String())
 	}
+	defer stream.Close()
 
-	output := newOutputBuffer(maxScriptOutputBytes)
-	var macroOutput string
-	reader := bufio.NewReaderSize(stdout, 64<<10)
-	for {
-		line, readErr := reader.ReadString('\n')
-		if len(line) > maxMacroPayloadBytes {
-			stopProcess()
-			return "", output.String(), stderr.String(), -1, errors.New("Automation macro emitted an oversized protocol message")
+	var result string
+	scanner := bufio.NewScanner(stream)
+	scanner.Buffer(make([]byte, 64<<10), maxMacroPayloadBytes+2)
+	var protocolErr error
+	for scanner.Scan() {
+		if result != "" {
+			protocolErr = errors.New("Automation worker emitted a message after its final result")
+			break
 		}
-		line = strings.TrimRight(line, "\r\n")
-		protocolPrefix := s.protocolPrefix()
-		if strings.HasPrefix(line, protocolPrefix) {
-			protocolErr := s.handleMacroProtocol(ctx, stdin, run, strings.TrimPrefix(line, protocolPrefix), &macroOutput)
-			if protocolErr != nil {
-				stopProcess()
-				return "", output.String(), stderr.String(), -1, protocolErr
-			}
-		} else if line != "" {
-			_, _ = output.Write([]byte(line + "\n"))
+		payload := scanner.Bytes()
+		if !utf8.Valid(payload) {
+			protocolErr = errors.New("Automation worker returned invalid UTF-8")
+			break
 		}
-		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) {
-				stopProcess()
-				return "", output.String(), stderr.String(), -1, readErr
-			}
+		var message macroProtocolMessage
+		if err := json.Unmarshal(payload, &message); err != nil {
+			protocolErr = fmt.Errorf("read Automation worker protocol: %w", err)
+			break
+		}
+		switch {
+		case message.Type == finalType && finalType == "registered":
+			result = string(payload)
+		case message.Type == finalType && len(message.Output) > 0 && string(message.Output) != "null":
+			result = string(message.Output)
+		case finalType == "registered" || query && message.Type != "textExtents":
+			protocolErr = fmt.Errorf("Automation worker sent unexpected %q in this context", message.Type)
+		default:
+			protocolErr = s.handleMacroProtocol(ctx, process.done, stdin, run, message)
+		}
+		if protocolErr != nil {
 			break
 		}
 	}
-	commandErr := <-waitDone
-	interruptClose.Do(func() { close(interruptDone) })
+	if protocolErr == nil {
+		if err := scanner.Err(); err != nil {
+			protocolErr = fmt.Errorf("read Automation worker output: %w", err)
+		}
+	}
+	if protocolErr != nil {
+		cancelProcess()
+	}
+	commandErr := process.wait()
 	if ctx.Err() != nil {
-		return "", output.String(), stderr.String(), -1, ctx.Err()
+		return "", stdout.String(), stderr.String(), -1, ctx.Err()
+	}
+	if protocolErr != nil {
+		return "", stdout.String(), stderr.String(), -1, protocolErr
 	}
 	if commandErr != nil {
 		code := -1
@@ -281,25 +333,18 @@ func (s *Service) runMacroProcess(ctx context.Context, command *exec.Cmd, run *a
 		if errors.As(commandErr, &exitError) {
 			code = exitError.ExitCode()
 		}
-		if strings.Contains(stderr.String(), "__NNK_AUTOMATION_CANCELLED__") {
-			return "", output.String(), stderr.String(), code, ErrMacroCanceled
-		}
-		return "", output.String(), stderr.String(), code, fmt.Errorf("run Lua Automation macro %q: %w: %s", macroName, commandErr, strings.TrimSpace(stderr.String()))
+		return "", stdout.String(), stderr.String(), code, fmt.Errorf("run Lua Automation worker: %w: %s", commandErr, strings.TrimSpace(stderr.String()))
 	}
-	if macroOutput == "" {
-		return "", output.String(), stderr.String(), 0, errors.New("Automation macro completed without returning a subtitle result")
+	if result == "" {
+		return "", stdout.String(), stderr.String(), 0, fmt.Errorf("Automation worker completed without returning %q", finalType)
 	}
-	if len(macroOutput) > maxMacroPayloadBytes {
-		return "", output.String(), stderr.String(), 0, errors.New("Automation macro output exceeds the size limit")
+	if len(result) > maxMacroPayloadBytes {
+		return "", stdout.String(), stderr.String(), 0, errors.New("Automation macro output exceeds the size limit")
 	}
-	return macroOutput, output.String(), stderr.String(), 0, nil
+	return result, stdout.String(), stderr.String(), 0, nil
 }
 
-func (s *Service) handleMacroProtocol(ctx context.Context, stdin io.Writer, run *activeRun, raw string, macroOutput *string) error {
-	var message macroProtocolMessage
-	if err := json.Unmarshal([]byte(raw), &message); err != nil {
-		return fmt.Errorf("read Automation macro protocol: %w", err)
-	}
+func (s *Service) handleMacroProtocol(ctx context.Context, processDone <-chan struct{}, stdin io.Writer, run *activeRun, message macroProtocolMessage) error {
 	switch message.Type {
 	case "dialog", "fileOpen", "fileSave", "textExtents":
 		if message.RequestID == "" {
@@ -313,6 +358,11 @@ func (s *Service) handleMacroProtocol(ctx context.Context, stdin io.Writer, run 
 		}
 		run.dialogs[message.RequestID] = responseChannel
 		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			delete(run.dialogs, message.RequestID)
+			s.mu.Unlock()
+		}()
 		if s.eventEmitter == nil {
 			return errors.New("Automation request host is unavailable")
 		}
@@ -320,53 +370,43 @@ func (s *Service) handleMacroProtocol(ctx context.Context, stdin io.Writer, run 
 			s.eventEmitter("automation:text-extents", TextExtentsEvent{
 				RunID: run.frontendID, RequestID: message.RequestID, Style: message.Style, Text: message.Text,
 			})
-			var response DialogResponse
-			select {
-			case response = <-responseChannel:
-			case <-ctx.Done():
-				return ctx.Err()
+		} else {
+			kind := "display"
+			if message.Type == "fileOpen" {
+				kind = "file-open"
+			} else if message.Type == "fileSave" {
+				kind = "file-save"
 			}
-			s.mu.Lock()
-			delete(run.dialogs, message.RequestID)
-			s.mu.Unlock()
-			responseLua, err := luaInputSource(response.Values)
-			if err != nil {
-				return err
+			title := message.Title
+			if title == "" {
+				title = run.macroTitle
 			}
-			line := strings.TrimSpace(strings.TrimPrefix(string(responseLua), "return "))
-			_, err = io.WriteString(stdin, line+"\n")
-			return err
+			s.eventEmitter("automation:dialog", DialogEvent{
+				RunID: run.frontendID, RequestID: message.RequestID, Kind: kind, Title: title,
+				Controls: message.Controls, Buttons: message.Buttons, DefaultButtons: message.DefaultButtons,
+				EscapeButton: message.EscapeButton, Options: message.Options,
+			})
 		}
-		kind := "display"
-		if message.Type == "fileOpen" {
-			kind = "file-open"
-		} else if message.Type == "fileSave" {
-			kind = "file-save"
-		}
-		title := message.Title
-		if title == "" {
-			title = run.macroTitle
-		}
-		s.eventEmitter("automation:dialog", DialogEvent{
-			RunID: run.frontendID, RequestID: message.RequestID, Kind: kind, Title: title,
-			Controls: message.Controls, Buttons: message.Buttons, DefaultButtons: message.DefaultButtons,
-			Options: message.Options,
-		})
 		var response DialogResponse
 		select {
 		case response = <-responseChannel:
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-processDone:
+			return errors.New("Automation worker exited while awaiting a dialog response")
 		}
-		s.mu.Lock()
-		delete(run.dialogs, message.RequestID)
-		s.mu.Unlock()
-		responseLua, err := luaInputSource(map[string]any{"button": response.Button, "values": response.Values})
+		var reply any = response.Values
+		if message.Type != "textExtents" {
+			reply = map[string]any{"button": response.Button, "values": response.Values}
+		}
+		responseLua, err := luaInputSource(reply)
 		if err != nil {
 			return err
 		}
-		line := strings.TrimSpace(strings.TrimPrefix(string(responseLua), "return "))
-		_, err = io.WriteString(stdin, line+"\n")
+		if len(responseLua) > maxMacroPayloadBytes {
+			return errors.New("Automation dialog response exceeds the size limit")
+		}
+		_, err = stdin.Write(bytes.TrimPrefix(responseLua, []byte("return ")))
 		return err
 	case "progress":
 		if s.eventEmitter != nil {
@@ -376,14 +416,8 @@ func (s *Service) handleMacroProtocol(ctx context.Context, stdin io.Writer, run 
 		if s.eventEmitter != nil {
 			s.eventEmitter("automation:log", LogEvent{RunID: run.frontendID, Message: message.Message})
 		}
-	case "result":
-		if len(message.Output) == 0 {
-			return errors.New("Automation macro result is empty")
-		}
-		if !json.Valid(message.Output) {
-			return errors.New("Automation macro result is invalid JSON")
-		}
-		*macroOutput = string(message.Output)
+	case "cancelled":
+		return ErrMacroCanceled
 	case "poll":
 		if err := ctx.Err(); err != nil {
 			return err

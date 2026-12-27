@@ -5,22 +5,32 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 )
 
 type scriptBundle struct {
-	id            string
-	entryPath     string
-	entryRelative string
-	files         map[string][]byte
+	id             string
+	entryPath      string
+	entryRelative  string
+	files          luaFiles
+	userInclude    luaFiles
+	bundledInclude luaFiles
+	runtime        luaFiles
 }
 
-func readScriptBundle(path string) (*scriptBundle, error) {
+type luaFiles map[string][]byte
+
+func (s *Service) readScriptBundle(path string) (*scriptBundle, error) {
+	if s.ensureResources != nil {
+		if err := s.ensureResources(); err != nil {
+			return nil, err
+		}
+	}
 	if !strings.EqualFold(filepath.Ext(path), ".lua") {
 		return nil, errors.New("Automation accepts explicit .lua scripts only; NNK .nonoka-plugin packages are separate")
 	}
@@ -56,13 +66,68 @@ func readScriptBundle(path string) (*scriptBundle, error) {
 		return nil, errors.New("Automation script must be inside its script directory")
 	}
 	entryRelative = filepath.ToSlash(entryRelative)
-	files := make(map[string][]byte)
+	files, err := readLuaTree(root, false)
+	if err != nil {
+		return nil, fmt.Errorf("read Automation script bundle: %w", err)
+	}
+	if _, ok := files[entryRelative]; !ok {
+		return nil, errors.New("Automation script entry was not included in its script bundle")
+	}
+	userInclude, err := readLuaTree(s.userInclude, true)
+	if err != nil {
+		return nil, fmt.Errorf("read user Automation includes: %w", err)
+	}
+	var bundledInclude luaFiles
+	if s.bundledInclude != "" {
+		bundledInclude, err = readLuaTree(s.bundledInclude, true)
+		if err != nil {
+			return nil, fmt.Errorf("read bundled Automation includes: %w", err)
+		}
+	}
+	var runtime luaFiles
+	if s.runtimeDirectory != "" {
+		runtime, err = readLuaTree(filepath.Join(s.runtimeDirectory, "jit"), true)
+		if err != nil {
+			return nil, fmt.Errorf("read Automation runtime modules: %w", err)
+		}
+	}
+	hash := sha256.New()
+	_, _ = fmt.Fprintf(hash, "automation-v2:%q:%q:", scriptPathKey(entryPath), scriptPathKey(entryRelative))
+	for _, tree := range []luaFiles{files, userInclude, bundledInclude, runtime} {
+		paths := make([]string, 0, len(tree))
+		for relative := range tree {
+			paths = append(paths, relative)
+		}
+		sort.Strings(paths)
+		_, _ = fmt.Fprintf(hash, "%d:", len(paths))
+		for _, relative := range paths {
+			contents := tree[relative]
+			_, _ = fmt.Fprintf(hash, "%q:%d:", relative, len(contents))
+			_, _ = hash.Write(contents)
+		}
+	}
+	return &scriptBundle{
+		id: hex.EncodeToString(hash.Sum(nil)), entryPath: entryPath, entryRelative: entryRelative,
+		files: files, userInclude: userInclude, bundledInclude: bundledInclude, runtime: runtime,
+	}, nil
+}
+
+func readLuaTree(directory string, optional bool) (luaFiles, error) {
+	root, err := os.OpenRoot(directory)
+	if optional && errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	files := make(luaFiles)
 	totalBytes := 0
-	err = filepath.WalkDir(root, func(current string, entry fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(root.FS(), ".", func(relative string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if current == root {
+		if relative == "." {
 			return nil
 		}
 		if entry.Type()&fs.ModeSymlink != 0 {
@@ -80,21 +145,29 @@ func readScriptBundle(path string) (*scriptBundle, error) {
 		if !entry.Type().IsRegular() || !strings.EqualFold(filepath.Ext(entry.Name()), ".lua") {
 			return nil
 		}
-		relative, relErr := filepath.Rel(root, current)
-		if relErr != nil {
-			return relErr
-		}
-		if depth := strings.Count(relative, string(os.PathSeparator)); depth > 31 {
+		if strings.Count(relative, "/") > 31 {
 			return fmt.Errorf("Automation script bundle exceeds the directory depth limit: %s", relative)
 		}
-		contents, readErr := os.ReadFile(current)
+		file, readErr := root.Open(filepath.FromSlash(relative))
+		if readErr != nil {
+			return readErr
+		}
+		defer file.Close()
+		info, readErr := file.Stat()
+		if readErr != nil {
+			return readErr
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("Automation Lua file must be regular: %s", relative)
+		}
+		contents, readErr := io.ReadAll(io.LimitReader(file, maxScriptSourceBytes+1))
 		if readErr != nil {
 			return readErr
 		}
 		if len(contents) > maxScriptSourceBytes {
 			return fmt.Errorf("Automation Lua file exceeds %d bytes: %s", maxScriptSourceBytes, relative)
 		}
-		if len(contents) >= 4 && string(contents[:4]) == "\x1bLua" {
+		if len(contents) != 0 && contents[0] == 0x1b {
 			return fmt.Errorf("Automation accepts Lua source, not bytecode: %s", relative)
 		}
 		totalBytes += len(contents)
@@ -104,43 +177,17 @@ func readScriptBundle(path string) (*scriptBundle, error) {
 		if len(files) >= maxScriptFiles {
 			return fmt.Errorf("Automation script bundle exceeds %d Lua files", maxScriptFiles)
 		}
-		files[filepath.ToSlash(relative)] = contents
+		files[relative] = contents
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read Automation script bundle: %w", err)
+		return nil, err
 	}
-	if _, ok := files[entryRelative]; !ok {
-		return nil, errors.New("Automation script entry was not included in its script bundle")
-	}
-	paths := make([]string, 0, len(files))
-	for relative := range files {
-		paths = append(paths, relative)
-	}
-	sort.Strings(paths)
-	hash := sha256.New()
-	for _, relative := range paths {
-		_, _ = hash.Write([]byte(relative))
-		_, _ = hash.Write([]byte{0})
-		_, _ = hash.Write(files[relative])
-		_, _ = hash.Write([]byte{0})
-	}
-	bundleHash := hex.EncodeToString(hash.Sum(nil))
-	pathIdentity := filepath.Clean(entryPath)
-	if runtime.GOOS == "windows" {
-		pathIdentity = strings.ToLower(pathIdentity)
-	}
-	identityHash := sha256.Sum256([]byte(pathIdentity + "\n" + entryRelative + "\n" + bundleHash))
-	return &scriptBundle{
-		id:            hex.EncodeToString(identityHash[:]),
-		entryPath:     entryPath,
-		entryRelative: entryRelative,
-		files:         files,
-	}, nil
+	return files, nil
 }
 
-func (bundle *scriptBundle) writeTo(root string) error {
-	for relative, contents := range bundle.files {
+func (files luaFiles) writeTo(root string) error {
+	for relative, contents := range files {
 		destination := filepath.Join(root, filepath.FromSlash(relative))
 		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
 			return err
@@ -150,37 +197,4 @@ func (bundle *scriptBundle) writeTo(root string) error {
 		}
 	}
 	return nil
-}
-
-func copyLuaTree(sourceRoot, destinationRoot string) error {
-	return filepath.WalkDir(sourceRoot, func(source string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if source == sourceRoot {
-			return nil
-		}
-		if entry.Type()&fs.ModeSymlink != 0 {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if entry.IsDir() || !entry.Type().IsRegular() || !strings.EqualFold(filepath.Ext(entry.Name()), ".lua") {
-			return nil
-		}
-		relative, err := filepath.Rel(sourceRoot, source)
-		if err != nil {
-			return err
-		}
-		contents, err := os.ReadFile(source)
-		if err != nil {
-			return err
-		}
-		destination := filepath.Join(destinationRoot, relative)
-		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
-			return err
-		}
-		return os.WriteFile(destination, contents, 0o600)
-	})
 }
