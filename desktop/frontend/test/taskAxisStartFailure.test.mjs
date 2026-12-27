@@ -5,7 +5,7 @@ import { createFrontendSsrServer, loadFrontendWailsRuntime } from "./helpers/vit
 
 const frontendRoot = fileURLToPath(new URL("..", import.meta.url));
 
-test("Aeg task start rejection keeps the saved document and carries revision intent in the sidecar", async t => {
+test("Aeg task start rejection leaves saved state and carries revision intent in the start request", async t => {
   const server = await createFrontendSsrServer(t, { root: frontendRoot });
   const { setTransport } = await loadFrontendWailsRuntime(server);
   t.after(() => setTransport(null));
@@ -31,10 +31,6 @@ test("Aeg task start rejection keeps the saved document and carries revision int
     async call(_objectID, _method, _windowName, request) {
       bridgeCalls.push(request.methodID);
       if (request.methodID === 3574782081) return structuredClone(savedDocument);
-      if (request.methodID === 3160308064) {
-        axisSidecar = { videoID: request.args[0], value: structuredClone(request.args[1]) };
-        return { schema: 1, video_id: request.args[0], axis: request.args[1].axis };
-      }
       throw new Error(`unexpected bridge method ${request.methodID}`);
     },
   });
@@ -52,7 +48,10 @@ test("Aeg task start rejection keeps the saved document and carries revision int
   };
   const rejectedProvider = {
     async capabilities() { return {}; },
-    async start() { throw new Error("provider rejected task start"); },
+    async start(_request, projection) {
+      axisSidecar = structuredClone(projection);
+      throw new Error("provider rejected task start");
+    },
   };
   await assert.rejects(startTranscriptionTask(rejectedProvider, {
     schema: 1,
@@ -72,15 +71,14 @@ test("Aeg task start rejection keeps the saved document and carries revision int
 
   assert.deepEqual(savedDocument.subtitles, [{ id: "saved-row", t0: 0, t1: 1, ja: "現稿", zh: "当前稿" }]);
   assert.equal(savedDocument.rev, 7);
-  assert.deepEqual(bridgeCalls, [3574782081, 3160308064],
-    "the route reads the current document and writes only its task sidecar before start");
-  assert.equal(axisSidecar.videoID, "existing-media");
-  assert.equal(axisSidecar.value.kind, "result-policy");
-  assert.equal(axisSidecar.value.expected_revision, 7);
-  assert.equal(axisSidecar.value.preserve_user_state, false);
-  assert.equal(Object.hasOwn(axisSidecar.value, "styles"), false,
+  assert.deepEqual(bridgeCalls, [3574782081], "a rejected start never writes the media axis");
+  assert.equal(axisSidecar.target_document_id, "existing-media");
+  assert.equal(axisSidecar.result_mode, "replace");
+  assert.equal(axisSidecar.expected_revision, 7);
+  assert.equal(axisSidecar.preserve_user_state, false);
+  assert.equal(Object.hasOwn(axisSidecar, "styles"), false,
     "Aeg's whole-document result policy does not carry the prior style table");
-  assert.equal(axisSidecar.value.axis.aeg_document.body_format, "ass");
+  assert.equal(axisSidecar.axis.aeg_document.body_format, "ass");
 });
 
 test("an Aeg task start records an absent-document revision precondition", async t => {
@@ -92,17 +90,16 @@ test("an Aeg task start records an absent-document revision precondition", async
   setTransport({
     async call(_objectID, _method, _windowName, request) {
       if (request.methodID === 3574782081) throw Object.assign(new Error("document_not_found"), { status: 404 });
-      if (request.methodID === 3160308064) {
-        axisSidecar = structuredClone(request.args[1]);
-        return { schema: 1, video_id: request.args[0], axis: request.args[1].axis };
-      }
       throw new Error(`unexpected bridge method ${request.methodID}`);
     },
   });
 
   const provider = {
     async capabilities() { return {}; },
-    async start() { throw new Error("provider rejected task start"); },
+    async start(_request, projection) {
+      axisSidecar = structuredClone(projection);
+      throw new Error("provider rejected task start");
+    },
   };
   await assert.rejects(startTranscriptionTask(provider, {
     schema: 1,
@@ -149,15 +146,18 @@ test("an Aeg empty-axis task captures whole replacement without inheriting old s
         return Buffer.from(ass).toString("base64");
       }
       bridgeCalls.push({ methodID: request.methodID, value: structuredClone(request.args[1]) });
-      if (request.methodID === 3160308064) return { schema: 1, video_id: request.args[0], axis: request.args[1] };
       if (request.methodID === 3574782081)
         throw Object.assign(new Error("document_not_found"), { status: 404 });
       throw new Error(`unexpected bridge method ${request.methodID}`);
     },
   });
+  let projection;
   const provider = {
     async capabilities() { return { runtime: { ready: true }, features: { video_multimodal: false } }; },
-    async start() { return { task_id: "empty-task", provider: "local", state: "queued" }; },
+    async start(_request, input) {
+      projection = input;
+      return { task_id: "empty-task", provider: "local", state: "queued" };
+    },
   };
 
   const file = await mediaLibrary.readSubtitle(subtitlePath);
@@ -178,15 +178,15 @@ test("an Aeg empty-axis task captures whole replacement without inheriting old s
   }, { ...input, rows: binding.rows, ass: binding.file }, source.aeg);
   await startTranscriptionTask(provider, task.request, "empty-media", task.axis, undefined, "aeg");
 
-  assert.deepEqual(bridgeCalls.map(call => call.methodID), [3574782081, 3160308064],
+  assert.deepEqual(bridgeCalls.map(call => call.methodID), [3574782081],
     "Aeg empty-axis tasks capture the absent-document revision before start");
-  assert.equal(bridgeCalls[1].value.kind, "result-policy");
-  assert.equal(bridgeCalls[1].value.expected_revision, -1);
-  assert.equal(bridgeCalls[1].value.preserve_user_state, false);
-  assert.equal(Object.hasOwn(bridgeCalls[1].value, "styles"), false);
-  assert.equal(bridgeCalls[1].value.axis.aeg_source, true);
-  assert.equal(bridgeCalls[1].value.axis.rows[0].bind.style, "");
-  assert.equal(bridgeCalls[1].value.axis.ass.styles, binding.file.styles);
+  assert.equal(projection.result_mode, "replace");
+  assert.equal(projection.expected_revision, -1);
+  assert.equal(projection.preserve_user_state, false);
+  assert.equal(Object.hasOwn(projection, "styles"), false);
+  assert.equal(projection.axis.aeg_source, true);
+  assert.equal(projection.axis.rows[0].bind.style, "");
+  assert.equal(projection.axis.ass.styles, binding.file.styles);
   const { document } = buildAegSharedDocument({
     subtitles: [{ id: "filled", t0: 1, t1: 2, ja: "音声", zh: "译文",
       ass: { zh: binding.rows[0].bind.lane }, style: { zh: "" } }],
@@ -203,16 +203,18 @@ test("an ordinary NNK empty-axis task keeps the native no-policy route", async t
   const { setTransport } = await loadFrontendWailsRuntime(server);
   t.after(() => setTransport(null));
   const { startTranscriptionTask } = await server.ssrLoadModule("/src/app/startTranscriptionTask.ts");
-  const writes = [];
+  let projection;
   setTransport({
     async call(_objectID, _method, _windowName, request) {
-      writes.push({ methodID: request.methodID, value: structuredClone(request.args[1]) });
-      return { schema: 1, video_id: request.args[0], axis: request.args[1] };
+      throw new Error(`unexpected bridge method ${request.methodID}`);
     },
   });
   const provider = {
     async capabilities() { return { runtime: { ready: true }, features: { video_multimodal: false } }; },
-    async start() { return { task_id: "nnk-empty-task", provider: "local", state: "queued" }; },
+    async start(_request, input) {
+      projection = input;
+      return { task_id: "nnk-empty-task", provider: "local", state: "queued" };
+    },
   };
 
   await startTranscriptionTask(provider, {
@@ -222,9 +224,7 @@ test("an ordinary NNK empty-axis task keeps the native no-policy route", async t
     correction: { enabled: true, media: "text" }, knowledge: "none", cleanup_intermediate: false,
   }, "nnk-empty-media", { kind: "empty", filename: "source.ass", rows: [] });
 
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0].methodID, 3160308064);
-  assert.equal(writes[0].value.kind, "empty");
+  assert.deepEqual(projection, { axis: { kind: "empty", filename: "source.ass", rows: [] } });
 });
 
 test("an accepted local Aeg task is not rebound after provider acceptance", async t => {
@@ -232,16 +232,12 @@ test("an accepted local Aeg task is not rebound after provider acceptance", asyn
   const { setTransport } = await loadFrontendWailsRuntime(server);
   t.after(() => setTransport(null));
   const { startTranscriptionTask } = await server.ssrLoadModule("/src/app/startTranscriptionTask.ts");
+  const { LocalExecutionProvider } = await server.ssrLoadModule("/src/providers/localProvider.ts");
   const writes = [];
   const saved = { schema: 1, video_id: "accepted-media", document_id: "accepted-media", rev: 3, styles: "styles" };
   setTransport({
     async call(_objectID, _method, _windowName, request) {
       if (request.methodID === 3574782081) return saved;
-      if (request.methodID === 3160308064) {
-        writes.push(structuredClone(request.args[1]));
-        if (writes.length > 1) throw new Error("local task sidecar was written after acceptance");
-        return { schema: 1, video_id: "accepted-media", axis: request.args[1].axis };
-      }
       throw new Error(`unexpected bridge method ${request.methodID}`);
     },
   });
@@ -250,10 +246,16 @@ test("an accepted local Aeg task is not rebound after provider acceptance", asyn
     rows: [{ id: "source-row", source_ass_event_id: "source-event", source_ass_style: "Main",
       t0: 1, t1: 2, ja: "原文", zh: "", spk: "" }],
   };
-  const provider = {
-    async capabilities() { return { features: { video_multimodal: false } }; },
-    async start() { return { task_id: "accepted-task", provider: "local", state: "queued" }; },
-  };
+  const provider = new LocalExecutionProvider({
+    async Capabilities() {
+      return { provider: "local", adapter_schema: 1, artifact_schema: 1, features: { video_multimodal: false } };
+    },
+    async StartTask(request) {
+      writes.push(request.document_projection);
+      assert.equal(request.axis.rows[0].id, undefined, "the engine axis remains the clean request");
+      return { schema: 1, task_id: "accepted-task", provider: "local", state: "queued" };
+    },
+  });
 
   await startTranscriptionTask(provider, {
     schema: 1, provider: "local",
@@ -275,16 +277,12 @@ test("a cloud Aeg submission asks the relay to bind its projection before upload
   const { setTransport } = await loadFrontendWailsRuntime(server);
   t.after(() => setTransport(null));
   const { startTranscriptionTask } = await server.ssrLoadModule("/src/app/startTranscriptionTask.ts");
-  const writes = [];
+  const { CloudExecutionProvider } = await server.ssrLoadModule("/src/providers/cloudProvider.ts");
   const saved = { schema: 1, video_id: "accepted-cloud-media", document_id: "accepted-cloud-media", rev: 3,
     styles: "styles" };
   setTransport({
     async call(_objectID, _method, _windowName, request) {
       if (request.methodID === 3574782081) return saved;
-      if (request.methodID === 3160308064) {
-        writes.push(structuredClone(request.args[1]));
-        return { schema: 1, video_id: "accepted-cloud-media", axis: request.args[1].axis };
-      }
       throw new Error(`unexpected bridge method ${request.methodID}`);
     },
   });
@@ -294,10 +292,16 @@ test("a cloud Aeg submission asks the relay to bind its projection before upload
       t0: 1, t1: 2, ja: "原文", zh: "", spk: "" }],
   };
   let launch;
-  const provider = {
-    async capabilities() { return { features: { video_multimodal: false } }; },
-    async start(_request, options) { launch = options; return { task_id: "accepted-cloud-task", provider: "cloud", state: "queued" }; },
-  };
+  const provider = new CloudExecutionProvider({
+    async capabilities() {
+      return { provider: "cloud", adapter_schema: 1, artifact_schema: 1, features: { video_multimodal: false } };
+    },
+    async startTask(mediaID, request) {
+      assert.equal(mediaID, "accepted-cloud-media");
+      launch = request.document_projection;
+      return { schema: 1, task_id: "accepted-cloud-task", provider: "cloud", state: "queued" };
+    },
+  });
 
   await startTranscriptionTask(provider, {
     schema: 1, provider: "cloud",
@@ -307,9 +311,8 @@ test("a cloud Aeg submission asks the relay to bind its projection before upload
     axis: { kind: "ja", rows: [{ t0: 1, t1: 2, ja: "原文", zh: "" }] },
   }, "accepted-cloud-media", axis, undefined, "aeg");
 
-  assert.deepEqual(launch, { bindDocumentAxis: true });
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0].task_id, undefined);
-  assert.equal(writes[0].preserve_user_state, false);
-  assert.equal(writes[0].axis.rows[0].id, "source-row");
+  assert.equal(launch.target_document_id, "accepted-cloud-media");
+  assert.equal(launch.expected_revision, 3);
+  assert.equal(launch.preserve_user_state, false);
+  assert.equal(launch.axis.rows[0].id, "source-row");
 });

@@ -30,11 +30,10 @@ test("the selected editor opens as an independent root without an in-window mode
 });
 
 test("NNK native close and Workbench editor selection keep their current save flow", async () => {
-  const [events, session, app, taskLaunch, aegRoot] = await Promise.all([
+  const [events, session, app, aegRoot] = await Promise.all([
     readFile(new URL("../src/editor/hooks/useDesktopEvents.ts", import.meta.url), "utf8"),
     readFile(new URL("../src/editor/session.ts", import.meta.url), "utf8"),
     readFile(new URL("../src/app/App.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../src/app/startTranscriptionTask.ts", import.meta.url), "utf8"),
     readFile(new URL("../src/aeg-editor/index.tsx", import.meta.url), "utf8"),
   ]);
 
@@ -62,9 +61,7 @@ test("NNK native close and Workbench editor selection keep their current save fl
   assert.doesNotMatch(taskStart, /documents\.importAxis\(/,
     "starting an Aeg ASS task must not replace the current draft before the task succeeds");
   assert.match(taskStart, /startTranscriptionTask\(\s*taskProvider, task\.request, targetMedia\.id, task\.axis, reportStartFailure/,
-    "the production transcription callback must use the tested sidecar-and-start boundary");
-  assert.match(taskLaunch, /submittedEditorMode === "aeg"[\s\S]*?documents\.replacementTaskPolicy\(videoID, \{ preserveUserState: false \}\)[\s\S]*?documents\.setAxis\(videoID, axis, projectionPolicy\)[\s\S]*?startProviderTask\(/,
-    "Aeg result replacement policy is captured before the provider starts");
+    "the production transcription callback must use the tested task projection boundary");
   assert.match(directImport, /importWorkbenchAxis\(media, source, editorMode, opened\)/,
     "the import uses the workbench preference at confirmation");
 });

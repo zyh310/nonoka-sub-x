@@ -1,12 +1,13 @@
 import { desktopWindows } from "../../bridge/windows.ts";
 import { mediaLibrary } from "../../bridge/library.ts";
 import { buildSrtFrom, type SrtLang } from "./assProjection.ts";
+import { HARD_SPACE, SOFT_BREAK, parseEventText } from "../../subtitles/ass/eventText.ts";
 import { retimeEventText } from "../../subtitles/ass/retime.ts";
 import { assSec, assTs } from "../../subtitles/format.ts";
 import {
   exportAssDocument, importAssDocument, karaokeTemplaterResultState,
 } from "../../subtitles/sharedDocument.ts";
-import type { SubtitleSource } from "../../subtitles/types.ts";
+import type { SubtitleSegment, SubtitleSource } from "../../subtitles/types.ts";
 import { joinPieces, normalizePieces, piecesDuration, srcToOut, type Piece } from "../../subtitles/pieces.ts";
 import {
   aegOriginalsAreVisible, aegPreviewOriginalVisibilityProjection,
@@ -56,13 +57,29 @@ function sourceForSrt(): SubtitleSource {
   if (!document) return source;
   const segments = [...source.segs, ...source.tracks.flatMap(track => track.segs)];
   const hiddenIDs = aegPreviewOriginalVisibilityProjection(document, segments).hiddenOriginalEventIDs;
-  const hideOriginal = <T extends { ja: string; ass_event_ids?: Partial<Record<"ja" | "zh", string>> }>(segment: T): T =>
-    segment.ass_event_ids?.ja && hiddenIDs.has(segment.ass_event_ids.ja)
-      ? { ...segment, ja: "" }
-      : segment;
+  const events = new Map(document.events.map(event => [event.id, event]));
+  const boundIDs = new Set(segments.flatMap(segment => Object.values(segment.ass_event_ids ?? {})));
+  const plain = (text: string) => parseEventText(text).plain.replaceAll(SOFT_BREAK, "\n").replaceAll(HARD_SPACE, " ");
+  const projectSide = (segment: SubtitleSegment, side: "ja" | "zh") => {
+    const id = segment.ass_event_ids?.[side];
+    if (!id) return segment.ass?.[side]?.comment ? "" : plain(segment[side] ?? "");
+    const event = events.get(id);
+    return event?.kind === "Dialogue" && !hiddenIDs.has(id) ? plain(event.text) : "";
+  };
+  const project = (segment: SubtitleSegment) => ({
+    ...segment, ja: projectSide(segment, "ja"), zh: projectSide(segment, "zh"),
+  });
+  const unbound = document.eventOrder.flatMap(id => {
+    const event = events.get(id);
+    if (boundIDs.has(id) || event?.kind !== "Dialogue") return [];
+    const t0 = assSec(event.fields.start ?? "");
+    const t1 = assSec(event.fields.end ?? "");
+    if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0 || t0 < 0) return [];
+    return [{ t0, t1, ja: "", zh: plain(event.text) }];
+  });
   return {
     ...source,
-    segs: source.segs.map(hideOriginal),
+    segs: [...source.segs.map(project), ...unbound],
     trackMeta: source.trackMeta ? {
       ...source.trackMeta,
       ja: { ...source.trackMeta.ja, hidden: false },
@@ -72,7 +89,7 @@ function sourceForSrt(): SubtitleSource {
       ...track,
       ja: { ...track.ja, hidden: false },
       zh: { ...track.zh, hidden: false },
-      segs: track.segs.map(hideOriginal),
+      segs: track.segs.map(project),
     })),
   };
 }

@@ -19,10 +19,7 @@ type SharedDocumentRows = Pick<EditDocument, "subtitles" | "tracks" | "track_met
   aeg_document?: AegStoredDocument;
 };
 type SharedSideStyles = Record<"ja" | "zh", string>;
-type SharedStyleContext = {
-  sheet: ReturnType<typeof composeSheet>;
-  fallbackStyles: SharedSideStyles;
-};
+type SharedStyleContext = { fallbackStyles: SharedSideStyles };
 
 export interface AegDirectAssImport {
   rows: AxisRow[];
@@ -172,7 +169,6 @@ function laneStyle(location: SharedSegmentLocation, side: "ja" | "zh", document:
 function sharedStyleContext(edit: SharedDocumentRows): SharedStyleContext {
   const sheet = composeSheet(edit.styles ?? "");
   return {
-    sheet,
     fallbackStyles: {
       ja: resolveStyleIn(sheet, "JP", "ja"),
       zh: resolveStyleIn(sheet, "CN", "zh"),
@@ -183,22 +179,18 @@ function sharedStyleContext(edit: SharedDocumentRows): SharedStyleContext {
 function setCommonStyle(
   location: SharedSegmentLocation,
   side: "ja" | "zh",
-  styleName: string,
+  styleName: string | undefined,
   edit: SharedDocumentRows,
   styleContext: SharedStyleContext,
 ): void {
   const next = { ...(location.segment.style ?? {}) };
   const explicit = location.segment.style?.[side];
-  const resolve = (name: string) => resolveStyleIn(styleContext.sheet, name, side);
-  if (explicit !== undefined && styleName === explicit) return;
-  if (explicit && styleName && resolve(explicit) === resolve(styleName)) return;
+  if (styleName === explicit) return;
   const inherited = location.track
     ? location.track[side].style ?? null
     : edit.track_meta[side].style ?? null;
-  const matchesInherited = inherited !== null && resolve(styleName) === resolve(inherited);
-  const matchesFallback = inherited === null && resolve(styleName) === styleContext.fallbackStyles[side];
-  if (styleName && !matchesInherited && !matchesFallback)
-    next[side] = styleName;
+  if (explicit === undefined && styleName === (inherited ?? styleContext.fallbackStyles[side])) return;
+  if (styleName !== undefined && (styleName === "" || styleName !== inherited)) next[side] = styleName;
   else delete next[side];
   if (Object.keys(next).length) location.segment.style = next;
   else delete location.segment.style;
@@ -392,10 +384,10 @@ export interface AegDocumentBuildResult {
   initialImport: boolean;
 }
 
-function buildSharedAssInput(edit: EditDocument, skipBound = false): { ass: string; sources: EventBinding[] } {
+function buildSharedAssInput(edit: EditDocument, skipBound = false): { ass: string; sources: (EventBinding & { style: string })[] } {
   const sheet = composeSheet(edit.styles ?? "");
   const lines: string[] = [];
-  const sources: EventBinding[] = [];
+  const sources: (EventBinding & { style: string })[] = [];
   const lanes: SharedSegmentLocation[][] = [
     edit.subtitles.map(segment => ({ segment, track: null })),
     ...edit.tracks.map(track => track.segs.map(segment => ({ segment, track }))),
@@ -414,11 +406,10 @@ function buildSharedAssInput(edit: EditDocument, skipBound = false): { ass: stri
           || left.location.segment.t1 - right.location.segment.t1 || left.index - right.index);
       for (const { location } of ordered) {
         const { segment } = location;
-        const requestedStyle = laneStyle(location, side, edit) ?? defaultNames[side];
-        const style = resolveStyleIn(sheet, requestedStyle, side);
+        const style = laneStyle(location, side, edit) ?? resolveStyleIn(sheet, defaultNames[side], side);
         const eventText = (segment[side] ?? "").replace(/\r?\n/g, "\\N");
-        lines.push(`Dialogue: 0,${assTs(segment.t0)},${assTs(segment.t1)},${style},${assNm(name)},0,0,0,,${eventText}`);
-        sources.push({ segment, side });
+        lines.push(`Dialogue: 0,${assTs(segment.t0)},${assTs(segment.t1)},Default,${assNm(name)},0,0,0,,${eventText}`);
+        sources.push({ segment, side, style });
       }
     }
   }
@@ -460,7 +451,8 @@ function buildFromImportedAss(edit: EditDocument, text: string): SharedSubtitleD
   document.sourceFormat = file.sections.some(section => section.name === "v4 styles") ? "ssa" : "ass";
   const remaining = buildSharedAssInput(edit, true);
   for (const [index, event] of importAssDocument(remaining.ass).events.entries()) {
-    const { segment, side } = remaining.sources[index];
+    const { segment, side, style } = remaining.sources[index];
+    event.fields.style = style;
     event.id = `event-${document.events.length}`;
     insertAssEventAtOrder(document, document.eventOrder.length, event);
     bindEvent(segment, side, event.id);
@@ -488,29 +480,43 @@ export function buildAegSharedDocument(edit: EditDocument, sourceAss?: string): 
     throw new Error("共享字幕行与临时 ASS Event 数量不一致");
   for (const [index, source] of built.sources.entries()) {
     const event = document.events[index];
-    const { segment, side } = source;
+    const { segment, side, style } = source;
     if (!event || event.kind !== "Dialogue" || !segment.id)
       throw new Error("无法为共享字幕行建立稳定的 ASS Event 关联");
+    event.fields.style = style;
     bindEvent(segment, side, event.id);
   }
   return { document, initialImport: true };
 }
 
+type AegRowSyncOptions = { text?: boolean; time?: boolean; style?: boolean; preserveAssText?: boolean; styleContext?: SharedStyleContext };
+
 /** Update only rows already associated with these Events; never build a NNK projection. */
 export function syncAegEventToSharedRow(
   event: SharedAssEvent,
   edit: SharedDocumentRows,
-  options: { text?: boolean; time?: boolean; style?: boolean; preserveAssText?: boolean; styleContext?: SharedStyleContext } = {},
+  options: AegRowSyncOptions = {},
 ): boolean {
   const bindings = bindingsByEvent(segmentsOf(edit));
   const binding = bindings.get(event.id);
   if (!binding) return false;
   const location = locateSharedSegment(edit, binding.segment.id ?? "");
   if (!location) throw new Error("Aeg Event 的共享字幕行身份无效：" + event.id);
+  syncAegEventToRow(event, edit, location, binding.side, options);
+  return true;
+}
+
+function syncAegEventToRow(
+  event: SharedAssEvent,
+  edit: SharedDocumentRows,
+  location: SharedSegmentLocation,
+  side: "ja" | "zh",
+  options: AegRowSyncOptions,
+): void {
   if (options.text !== false) {
-    const currentText = location.segment[binding.side] ?? "";
+    const currentText = location.segment[side] ?? "";
     if (normalizedHardBreakText(currentText) !== normalizedHardBreakText(event.text))
-      location.segment[binding.side] = options.preserveAssText ? event.text : normalizedHardBreakText(event.text);
+      location.segment[side] = options.preserveAssText ? event.text : normalizedHardBreakText(event.text);
   }
   if (options.time !== false) {
     const start = parseAssTime(event.fields.start ?? "");
@@ -521,24 +527,33 @@ export function syncAegEventToSharedRow(
     location.segment.t1 = end;
   }
   if (options.style !== false)
-    setCommonStyle(location, binding.side, event.fields.style ?? "", edit,
+    setCommonStyle(location, side, event.fields.style, edit,
       options.styleContext ?? sharedStyleContext(edit));
-  return true;
 }
 
 export function syncAegEventsToSharedRows(document: SharedSubtitleDocument, edit: SharedDocumentRows): void {
   const eventsByID = new Map(document.events.map(event => [event.id, event]));
   const styleContext = sharedStyleContext(edit);
-  for (const segment of segmentsOf(edit)) {
+  const locations: SharedSegmentLocation[] = [
+    ...edit.subtitles.map(segment => ({ segment, track: null })),
+    ...edit.tracks.flatMap(track => track.segs.map(segment => ({ segment, track }))),
+  ];
+  const segmentCounts = new Map<string | undefined, number>();
+  for (const { segment } of locations)
+    segmentCounts.set(segment.id, (segmentCounts.get(segment.id) ?? 0) + 1);
+  bindingsByEvent(locations.map(location => location.segment));
+  const syncOptions = { time: false, preserveAssText: Boolean(document.sourceFormat), styleContext };
+  for (const location of locations) {
+    const { segment } = location;
     const linked: SharedAssEvent[] = [];
     for (const side of ["ja", "zh"] as const) {
       const eventID = segment.ass_event_ids?.[side];
       if (!eventID) continue;
       const event = eventsByID.get(eventID);
       if (!event) continue;
-      syncAegEventToSharedRow(event, edit, {
-        time: false, preserveAssText: Boolean(document.sourceFormat), styleContext,
-      });
+      if (!segment.id || segmentCounts.get(segment.id) !== 1)
+        throw new Error("Aeg Event 的共享字幕行身份无效：" + event.id);
+      syncAegEventToRow(event, edit, location, side, syncOptions);
       linked.push(event);
     }
     if (!linked.length) continue;
@@ -583,8 +598,8 @@ export function insertAegDialogueAsSharedRow(
     t0: start, t1: end, ja: "", zh: "", [side]: event.text, ass_event_ids: { [side]: event.id },
   };
   const inheritedStyle = track?.[side].style ?? edit.track_meta[side].style ?? null;
-  const style = event.fields.style?.trim() ?? "";
-  if (style && style !== inheritedStyle) segment.style = { [side]: style };
+  const style = event.fields.style;
+  if (style !== undefined && style !== inheritedStyle) segment.style = { [side]: style };
 
   const orderByRow = destination.map((row, index) => {
     const indices = Object.values(row.ass_event_ids ?? {})
@@ -684,36 +699,39 @@ export function prepareAegDirectAssImport(
   includeAllDialogues = false,
 ): AegDirectAssImport {
   const eventsByID = new Map(source.events.map(event => [event.id, event]));
-  const rows = (includeAllDialogues
-    ? source.events.flatMap(event => {
-      if (event.kind !== "Dialogue" || event.fields.effect?.trim().toLowerCase() === "fx") return [];
+  const rows = sourceRows.map(row => {
+    const next: AxisRow = structuredClone(row);
+    if (!Object.keys(next.ass_event_ids ?? {}).length && row.source_ass_event_id)
+      next.ass_event_ids = { ja: row.source_ass_event_id };
+    const styles: Partial<Record<"ja" | "zh", string>> = { ...row.style };
+    for (const side of ["ja", "zh"] as const) {
+      const eventID = next.ass_event_ids?.[side];
+      if (!eventID) continue;
+      const event = eventsByID.get(eventID);
+      if (!event || event.kind !== "Dialogue")
+        throw new Error(`Aeg 直导字幕行引用了不存在的 Dialogue Event：${eventID}`);
+      next[side] = event.text;
+      if (event.fields.style !== undefined) styles[side] = event.fields.style;
+      else delete styles[side];
+    }
+    if (Object.keys(styles).length) next.style = styles;
+    else delete next.style;
+    return next;
+  });
+  if (includeAllDialogues) {
+    const boundEventIDs = new Set(rows.flatMap(row => Object.values(row.ass_event_ids ?? {})));
+    for (const event of source.events) {
+      if (boundEventIDs.has(event.id) || event.kind !== "Dialogue"
+        || event.fields.effect?.trim().toLowerCase() === "fx") continue;
       const t0 = parseAssTime(event.fields.start ?? "");
       const t1 = parseAssTime(event.fields.end ?? "");
-      if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0 || t0 < 0) return [];
-      return [{
+      if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0 || t0 < 0) continue;
+      rows.push({
         t0, t1, ja: "", zh: event.text, spk: "", ass_event_ids: { zh: event.id },
         ...(event.fields.style !== undefined ? { style: { zh: event.fields.style } } : {}),
-      } satisfies AxisRow];
-    })
-    : sourceRows.map(row => {
-      const next: AxisRow = structuredClone(row);
-      if (!Object.keys(next.ass_event_ids ?? {}).length && row.source_ass_event_id)
-        next.ass_event_ids = { ja: row.source_ass_event_id };
-      const styles: Partial<Record<"ja" | "zh", string>> = { ...row.style };
-      for (const side of ["ja", "zh"] as const) {
-        const eventID = next.ass_event_ids?.[side];
-        if (!eventID) continue;
-        const event = eventsByID.get(eventID);
-        if (!event || event.kind !== "Dialogue")
-          throw new Error(`Aeg 直导字幕行引用了不存在的 Dialogue Event：${eventID}`);
-        next[side] = event.text;
-        if (event.fields.style !== undefined) styles[side] = event.fields.style;
-        else delete styles[side];
-      }
-      if (Object.keys(styles).length) next.style = styles;
-      else delete next.style;
-      return next;
-    })).map(row => ({ ...row }));
+      });
+    }
+  }
 
   assignAegDirectImportTrackGroups(rows);
 

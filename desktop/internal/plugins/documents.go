@@ -72,13 +72,13 @@ func (s *Service) SaveDocument(pluginID, mediaID string, document map[string]any
 	if err != nil {
 		return nil, err
 	}
+	current, readErr := documents.Document(mediaID)
+	if readErr != nil {
+		return nil, readErr
+	}
 	_, ownershipSupplied := document["effect_ownership"]
 	_, kSourcesSupplied := document["nnk_k_source_segment_ids"]
 	if !ownershipSupplied || !kSourcesSupplied {
-		current, readErr := documents.Document(mediaID)
-		if readErr != nil {
-			return nil, readErr
-		}
 		if (!ownershipSupplied && current["effect_ownership"] != nil) || (!kSourcesSupplied && current["nnk_k_source_segment_ids"] != nil) {
 			preserving := make(map[string]any, len(document)+1)
 			for key, value := range document {
@@ -98,6 +98,13 @@ func (s *Service) SaveDocument(pluginID, mediaID string, document map[string]any
 			if err != nil {
 				return nil, err
 			}
+		}
+	}
+	if shared := current["aeg_document"]; shared != nil {
+		// The provider checks all surviving Event and Style references before writing.
+		payload["aeg_document"] = shared
+		if _, supplied := payload["styles"]; !supplied {
+			payload["styles"] = current["styles"]
 		}
 	}
 	return documents.SaveDocument(mediaID, payload)

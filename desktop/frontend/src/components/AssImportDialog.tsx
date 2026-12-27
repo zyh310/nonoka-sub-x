@@ -46,7 +46,9 @@ export async function readAxisSource(file: File, editorMode: EditorMode = "nnk")
     document.sourceFormat = /\.ssa$/i.test(file.name) ? "ssa" : "ass";
     const axis = createAssAxisSource(document, { preserveSourceIdentity: true });
     const completeOnly = !axis.nativeParse.rows.length || requiresLosslessAegImport(document);
-    return { filename: file.name, parse, kind: completeOnly ? "zh" : axis.defaultParse.kind, decoded,
+    const hasPair = completeOnly && axis.forKind("bi").rows.some(row => row.ass_event_ids?.ja && row.ass_event_ids.zh);
+    const kind = hasPair ? "bi" : completeOnly ? "zh" : axis.defaultParse.kind;
+    return { filename: file.name, parse, kind, decoded,
       aeg: { document, axis, completeOnly } };
   }
   if (parse.rows.length === 0) throw new Error(`「${file.name}」里没有读到任何字幕行，换一份试试`);

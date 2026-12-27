@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -1912,7 +1913,10 @@ class LocalProvider:
         from .transcription import DEFAULT_ENGINE, ReadinessContext, requested_engine, requested_options
 
         specs = self._engine_specs()
-        validated = validate_request(with_engine_options(request, _saved_engine_options(self._settings)), engines=specs)
+        engine_request = dict(request)
+        direct_projection = "document_projection" in engine_request
+        projection_input = engine_request.pop("document_projection", None)
+        validated = validate_request(with_engine_options(engine_request, _saved_engine_options(self._settings)), engines=specs)
         if self._issues_override and self._issues:
             issue = self._issues[0]
             raise ProviderError(issue["code"], issue["message"], http_status=503)
@@ -1974,6 +1978,14 @@ class LocalProvider:
             problem = self._knowledge_problem(validated)
             if problem:
                 raise ProviderError("missing_knowledge_package", problem, http_status=503)
+        source = validated.get("source") if isinstance(validated.get("source"), Mapping) else {}
+        video_id = str(source.get("video_id") or "")
+        result_task_id = validated.get("result_task_id")
+        relay_scoped = isinstance(result_task_id, str)
+        if direct_projection:
+            if relay_scoped or validated.get("projection", "document") == "none":
+                raise ProviderError("invalid_document", "This task does not accept a new subtitle axis")
+            axis, intent = self._prepare_task_projection(video_id, projection_input)
         task_id = uuid.uuid4().hex
         now = utc_now()
         snapshot = {
@@ -2009,23 +2021,14 @@ class LocalProvider:
         task_dir = self._task_dir(task_id)
         _keep_side_tracks(validated, task_dir)
         _atomic_json(task_dir / "request.json", validated)
-        source = validated.get("source") if isinstance(validated.get("source"), Mapping) else {}
-        video_id = str(source.get("video_id") or "")
-        result_task_id = validated.get("result_task_id")
-        relay_scoped = isinstance(result_task_id, str)
         if video_id and validated.get("projection", "document") != "none":
-            accepted_projection = (
-                self._read_accepted_projection(result_task_id) if relay_scoped else None
-            )
-            axis = (
-                accepted_projection["axis"]
-                if accepted_projection is not None else self._read_axis(video_id)
-            )
-            intent = (
-                accepted_projection["intent"]
-                if accepted_projection is not None
-                else None if relay_scoped else self._read_projection_intent(video_id)
-            )
+            if not direct_projection:
+                accepted = self._read_accepted_projection(result_task_id) if relay_scoped else None
+                if accepted is not None and accepted["video_id"] != video_id:
+                    raise ProviderError("invalid_document", "Accepted subtitle axis belongs to another media entry")
+                axis = accepted["axis"] if accepted is not None else self._read_axis(video_id)
+                intent = (accepted["intent"] if accepted is not None
+                          else None if relay_scoped else self._read_projection_intent(video_id))
             # An already-bound policy belongs to its accepted task. A newly
             # accepted task may only consume an unbound media intent. A relay
             # continuation is the same accepted task, so keep its exact bound
@@ -2041,7 +2044,7 @@ class LocalProvider:
                 _atomic_json(task_dir / "projection-axis.json", axis)
             if intent is not None:
                 _atomic_json(task_dir / "projection-intent.json", intent)
-                if not relay_scoped:
+                if not relay_scoped and not direct_projection:
                     self._clear_projection_intent(video_id)
         _atomic_json(task_dir / "snapshot.json", snapshot)
         dropped = dropped_fields(request, validated)
@@ -2054,8 +2057,6 @@ class LocalProvider:
                 "fields": {"engine": spec.id, "dropped": dropped},
             })
         self._spawn(task_id)
-        if video_id and validated.get("projection", "document") != "none" and not relay_scoped:
-            self._clear_projection_intent(video_id)
         return self.status(task_id)
 
     def status(self, task_id: str) -> dict[str, Any]:
@@ -2552,7 +2553,7 @@ class LocalProvider:
         except AxisError as exc:
             raise ProviderError("invalid_axis", f"The accepted task's subtitle axis is invalid: {exc}") from exc
         intent = value.get("intent")
-        return {"axis": axis, "intent": intent if isinstance(intent, dict) else None}
+        return {"video_id": value.get("video_id"), "axis": axis, "intent": intent if isinstance(intent, dict) else None}
 
     def _task_ass_sources(self, video_id: str) -> Iterable[str]:
         """ASS sources kept by accepted local tasks and cloud relays, including retryable results."""
@@ -2608,7 +2609,7 @@ class LocalProvider:
         except (OSError, json.JSONDecodeError) as exc:
             raise ProviderError("invalid_axis", "Cannot read the saved subtitle axis") from exc
         try:
-            return normalize_axis(value, preserve_source_metadata=True)
+            return normalize_axis(value, allow_empty=True, preserve_source_metadata=True)
         except AxisError as exc:
             raise ProviderError("invalid_axis", f"The saved subtitle axis is invalid: {exc}") from exc
 
@@ -2622,6 +2623,73 @@ class LocalProvider:
             "result_policy": self._read_projection_intent(video_id),
         }
 
+    def _normalize_projection_axis(self, video_id: str, raw: Any) -> dict[str, Any] | None:
+        try:
+            axis = normalize_axis(raw, allow_empty=True, preserve_source_metadata=True)
+        except AxisError as exc:
+            raise ProviderError("invalid_axis", str(exc)) from exc
+        if axis is None:
+            return None
+        if "ass" in axis:
+            text = raw["ass"].get("text")
+            if isinstance(text, str) and text:
+                if len(text) > _MAX_ASS_CHARS:
+                    raise ProviderError("invalid_axis", "ASS file is too large")
+                axis["ass"]["sha"] = self.documents.store_ass_text(video_id, text)
+            if not axis["ass"].get("sha"):
+                del axis["ass"]
+        if axis.get("aeg_import"):
+            aeg_document = axis.get("aeg_document")
+            if not isinstance(aeg_document, Mapping):
+                raise ProviderError("invalid_document", "Aeg 日文 ASS 任务侧车缺少 aeg_document")
+            try:
+                seed = ass_document_projection(axis["rows"], video_id=video_id, title=video_id,
+                                               max_speakers=max(1, len(axis["rows"])))
+            except AxisError as exc:
+                raise ProviderError("invalid_axis", str(exc)) from exc
+            _validate_aeg_document_extension(
+                aeg_document, seed.get("subtitles"), seed.get("tracks"), axis.get("source_styles", "")
+            )
+        return axis
+
+    def _normalize_result_policy(self, video_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+        result_mode = str(raw.get("result_mode") or "")
+        target_document_id = str(raw.get("target_document_id") or video_id)
+        target_media_id, _ = self.documents.split_document_id(target_document_id)
+        if result_mode not in {"replace", "keep"} or target_media_id != video_id:
+            raise ProviderError("invalid_document", "Invalid subtitle result policy")
+        expected_revision = raw.get("expected_revision")
+        if expected_revision is not None:
+            try:
+                expected_revision = int(expected_revision)
+            except (TypeError, ValueError) as exc:
+                raise ProviderError("invalid_document", "Invalid expected document revision") from exc
+            if expected_revision < -1:
+                raise ProviderError("invalid_document", "Invalid expected document revision")
+        intent = {"result_mode": result_mode, "target_document_id": target_document_id,
+                  "expected_revision": expected_revision}
+        styles = raw.get("styles")
+        if styles is not None:
+            if not isinstance(styles, str):
+                raise ProviderError("invalid_document", "Document styles must be a string")
+            if len(styles.encode("utf-8")) > _MAX_STYLES_BYTES:
+                raise ProviderError("invalid_document", "Document styles sheet is too large")
+            intent["styles"] = styles
+        preserve = raw.get("preserve_user_state")
+        if preserve is not None:
+            if not isinstance(preserve, bool):
+                raise ProviderError("invalid_document", "Invalid current-document preservation policy")
+            intent["preserve_user_state"] = preserve
+        return intent
+
+    def _prepare_task_projection(
+        self, video_id: str, value: Any,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        if not _safe_component(video_id) or not isinstance(value, Mapping) or "axis" not in value:
+            raise ProviderError("invalid_document", "Invalid task document projection")
+        intent = self._normalize_result_policy(video_id, value) if "result_mode" in value else None
+        return self._normalize_projection_axis(video_id, value["axis"]), intent
+
     def set_document_axis(self, video_id: str, value: Mapping[str, Any]) -> dict[str, Any]:
         """Record (or clear) the axis a run on this video must land on.
 
@@ -2633,16 +2701,28 @@ class LocalProvider:
         if not _safe_component(video_id) or not isinstance(value, Mapping):
             raise ProviderError("invalid_document", "Invalid axis payload")
         axis_value = value.get("axis")
+        if isinstance(axis_value, Mapping) and axis_value.get("kind") == "release-task-axis":
+            task_id = str(axis_value.get("task_id") or "")
+            if not re.fullmatch(r"rly_[0-9a-f]{24}", task_id):
+                raise ProviderError("invalid_document", "Invalid relay task id")
+            accepted = self._read_accepted_projection(task_id)
+            if accepted is not None and accepted["video_id"] == video_id:
+                self._accepted_projection_path(task_id).unlink(missing_ok=True)
+            return {"schema": 1, "video_id": video_id}
         if isinstance(axis_value, Mapping) and axis_value.get("kind") == "accept-task-axis":
             task_id = str(axis_value.get("task_id") or "")
             if not _safe_component(task_id):
                 raise ProviderError("invalid_document", "Invalid accepted task id")
-            axis = self._read_axis(video_id)
-            intent = self._read_projection_intent(video_id)
-            if intent is not None and intent.get("task_id"):
-                intent = None
+            incoming = "document_projection" in axis_value
+            if incoming:
+                axis, intent = self._prepare_task_projection(video_id, axis_value["document_projection"])
+            else:
+                axis = self._read_axis(video_id)
+                intent = self._read_projection_intent(video_id)
+                if intent is not None and intent.get("task_id"):
+                    intent = None
             self._write_accepted_projection(video_id, task_id, axis, {**intent, "task_id": task_id} if intent else None)
-            if intent is not None:
+            if intent is not None and not incoming:
                 self._clear_projection_intent(video_id)
             return {"schema": 1, "video_id": video_id, "axis": axis}
         update_axis = True
@@ -2653,78 +2733,19 @@ class LocalProvider:
             raw_intent = axis_value
             update_axis = "axis" in raw_intent
             axis_value = raw_intent.get("axis")
-            result_mode = str(raw_intent.get("result_mode") or "")
-            target_document_id = str(raw_intent.get("target_document_id") or video_id)
-            expected_revision = raw_intent.get("expected_revision")
-            raw_styles = raw_intent.get("styles")
-            raw_preserve_user_state = raw_intent.get("preserve_user_state")
+            intent = self._normalize_result_policy(video_id, raw_intent)
             retry_task_id = str(raw_intent.get("retry_task_id") or "")
             policy_task_id = str(raw_intent.get("task_id") or raw_intent.get("retry_task_id") or "")
-            target_media_id, _ = self.documents.split_document_id(target_document_id)
-            if result_mode not in {"replace", "keep"} or target_media_id != video_id:
-                raise ProviderError("invalid_document", "Invalid subtitle result policy")
             if retry_task_id and not _safe_component(retry_task_id):
                 raise ProviderError("invalid_document", "Invalid retry task id")
             if policy_task_id and not _safe_component(policy_task_id):
                 raise ProviderError("invalid_document", "Invalid result task id")
-            if expected_revision is not None:
-                try:
-                    expected_revision = int(expected_revision)
-                except (TypeError, ValueError) as exc:
-                    raise ProviderError("invalid_document", "Invalid expected document revision") from exc
-                if expected_revision < -1:
-                    raise ProviderError("invalid_document", "Invalid expected document revision")
-            if raw_styles is not None and not isinstance(raw_styles, str):
-                raise ProviderError("invalid_document", "Document styles must be a string")
-            if isinstance(raw_styles, str) and len(raw_styles.encode("utf-8")) > _MAX_STYLES_BYTES:
-                raise ProviderError("invalid_document", "Document styles sheet is too large")
-            if raw_preserve_user_state is not None and not isinstance(raw_preserve_user_state, bool):
-                raise ProviderError("invalid_document", "Invalid current-document preservation policy")
-            intent = {
-                "result_mode": result_mode,
-                "target_document_id": target_document_id,
-                "expected_revision": expected_revision,
-            }
-            if raw_styles is not None:
-                intent["styles"] = raw_styles
-            if raw_preserve_user_state is not None:
-                intent["preserve_user_state"] = raw_preserve_user_state
             if policy_task_id:
                 intent["task_id"] = policy_task_id
         elif isinstance(axis_value, Mapping) and axis_value.get("kind") == "clear-result-policy":
             self._clear_projection_intent(video_id)
             return {"schema": 1, "video_id": video_id, "axis": self._read_axis(video_id)}
-        if not update_axis:
-            axis = self._read_axis(video_id)
-        else:
-            try:
-                axis = normalize_axis(axis_value, allow_empty=True, preserve_source_metadata=True)
-            except AxisError as exc:
-                raise ProviderError("invalid_axis", str(exc)) from exc
-            # An ASS axis brings its file: kept beside the document now (the axis records only
-            # its sha), so the run's document can patch it however long the run takes.
-            if axis is not None and "ass" in axis:
-                text = axis_value["ass"].get("text") if isinstance(axis_value.get("ass"), Mapping) else None
-                if isinstance(text, str) and text:
-                    if len(text) > _MAX_ASS_CHARS:
-                        raise ProviderError("invalid_axis", "ASS file is too large")
-                    axis["ass"]["sha"] = self.documents.store_ass_text(video_id, text)
-                if not axis["ass"].get("sha"):
-                    del axis["ass"]
-            if axis is not None and axis.get("aeg_import"):
-                aeg_document = axis.get("aeg_document")
-                if not isinstance(aeg_document, Mapping):
-                    raise ProviderError("invalid_document", "Aeg 日文 ASS 任务侧车缺少 aeg_document")
-                try:
-                    seed = ass_document_projection(
-                        axis["rows"], video_id=video_id, title=str(value.get("title") or video_id),
-                        max_speakers=max(1, len(axis["rows"])),
-                    )
-                except AxisError as exc:
-                    raise ProviderError("invalid_axis", str(exc)) from exc
-                _validate_aeg_document_extension(
-                    aeg_document, seed.get("subtitles"), seed.get("tracks"), axis.get("source_styles", "")
-                )
+        axis = self._normalize_projection_axis(video_id, axis_value) if update_axis else self._read_axis(video_id)
         if update_axis:
             if axis is None:
                 self._axis_path(video_id).unlink(missing_ok=True)
@@ -3041,8 +3062,10 @@ class LocalProvider:
         if not isinstance(artifacts, Mapping) or not artifacts:
             raise ProviderError("invalid_artifacts", "Projection artifacts are required")
         accepted_projection = self._read_accepted_projection(task_id)
+        if accepted_projection is not None and accepted_projection["video_id"] != video_id:
+            raise ProviderError("invalid_document", "Accepted subtitle axis belongs to another media entry")
         projection_intent = accepted_projection.get("intent") if accepted_projection is not None else None
-        if projection_intent is None:
+        if accepted_projection is None:
             pending_intent = self._read_projection_intent(video_id)
             if pending_intent is not None and pending_intent.get("task_id") == task_id:
                 projection_intent = pending_intent
@@ -3584,7 +3607,7 @@ class LocalProvider:
             else None if projection_axis_bound
             else self._read_axis(video_id)
         )
-        seated = axis is not None and axis["kind"] in {"empty", "ja"}
+        seated = axis is not None and bool(axis["rows"]) and axis["kind"] in {"empty", "ja"}
         aeg_source_text_ass_axis = bool(
             axis is not None
             and axis["kind"] == "ja"
@@ -3663,10 +3686,10 @@ class LocalProvider:
         if isinstance(raw_styles, str) and len(raw_styles.encode("utf-8")) > _MAX_STYLES_BYTES:
             raise ProviderError("invalid_document", "Document styles sheet is too large")
         source_styles = axis.get("source_styles") if axis is not None else None
-        if source_styles:
-            preserve_source_styles = bool(
-                aeg_source_text_ass_axis or (axis is not None and axis.get("aeg_source") is True)
-            )
+        if source_styles is None and aeg_empty_ass_axis and isinstance(axis.get("ass"), Mapping):
+            source_styles = axis["ass"].get("styles")
+        preserve_source_styles = aeg_source_text_ass_axis or aeg_empty_ass_axis
+        if source_styles or (preserve_source_styles and source_styles is not None):
             projection["styles"] = (
                 source_styles
                 if preserve_source_styles else merge_ass_style_text(raw_styles or "", source_styles)
@@ -3694,7 +3717,7 @@ class LocalProvider:
         if target_media_id != video_id or result_mode not in {"replace", "keep"}:
             raise ProviderError("invalid_document", "Invalid subtitle result policy")
         expected_revision = intent.get("expected_revision") if intent is not None else None
-        preserve_user_state = intent.get("preserve_user_state", True) if intent is not None else True
+        preserve_user_state = (intent or {}).get("preserve_user_state", True)
         if not isinstance(preserve_user_state, bool):
             raise ProviderError("invalid_document", "Invalid current-document preservation policy")
         if expected_revision is not None:

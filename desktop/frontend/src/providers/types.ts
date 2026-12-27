@@ -262,6 +262,15 @@ export interface TaskProjectionPolicy {
   preserveUserState?: boolean;
 }
 
+/** Desktop-only inputs for the result document, independent of the engine request. */
+export interface TaskDocumentProjection {
+  axis: TaskAxis | null;
+  result_mode?: TaskProjectionPolicy["resultMode"];
+  target_document_id?: string;
+  expected_revision?: number | null;
+  preserve_user_state?: boolean;
+}
+
 export interface TaskProgress {
   completed: number;
   total: number | null;
@@ -358,7 +367,7 @@ export interface ArtifactManifest {
 export interface ExecutionProvider {
   capabilities(): Promise<Capabilities>;
   listTasks(): Promise<TaskListItem[]>;
-  start(request: TaskRequest, options?: { bindDocumentAxis?: boolean }): Promise<TaskSnapshot>;
+  start(request: TaskRequest, projection?: TaskDocumentProjection): Promise<TaskSnapshot>;
   status(taskId: string): Promise<TaskSnapshot>;
   events(taskId: string, afterCursor: number): Promise<TaskEventPage>;
   cancel(taskId: string): Promise<TaskSnapshot>;

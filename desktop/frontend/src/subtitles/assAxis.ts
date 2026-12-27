@@ -22,7 +22,7 @@ import { parseAssFile } from "./ass/file.ts";
 import type { SubtitleImportRole } from "./types.ts";
 import { projectAssTextForNnk } from "./assTextProjection.ts";
 import {
-  isGeneratedAssEffect, sharedSegmentIDForAssEvent, type SharedSubtitleDocument,
+  isGeneratedAssEffect, parseAssTime, sharedSegmentIDForAssEvent, type SharedSubtitleDocument,
 } from "./sharedDocument.ts";
 
 export type AxisKind = "empty" | "ja" | "zh" | "bi";
@@ -372,8 +372,8 @@ function assDocumentEvents(document: SharedSubtitleDocument): { events: RawEvent
     if (event.kind !== "Dialogue" || isGeneratedAssEffect(event.fields.effect ?? "")) continue;
     const style = event.fields.style ?? "";
     if (NOTE_STYLES.has(style.trim().toLowerCase())) { skipped++; continue; }
-    const t0 = parseTime(event.fields.start ?? "");
-    const t1 = parseTime(event.fields.end ?? "");
+    const t0 = parseAssTime(event.fields.start ?? "");
+    const t1 = parseAssTime(event.fields.end ?? "");
     if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0) { skipped++; continue; }
     events.push({
       t0, t1, style, text: cleanAssText(event.text),

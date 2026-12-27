@@ -90,3 +90,8 @@ export function syncAegDocumentToSharedRows(
     insertAegDialogueAsSharedRow(current, eventID, rows, sourceEventID);
   syncAegEventsToSharedRows(current, rows);
 }
+
+/** Check frame-snap writeback before changing the live Events or taking an undo snapshot. */
+export function validateAegFrameSnap(document: SharedSubtitleDocument): void {
+  syncAegEventsToSharedRows(document, structuredClone(sharedRows(document)));
+}

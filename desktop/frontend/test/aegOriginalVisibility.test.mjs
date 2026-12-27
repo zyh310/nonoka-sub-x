@@ -182,11 +182,13 @@ test("Aeg 生产预览只服从 Aeg 开关，隐藏两类原文并保留译文",
 });
 
 test("Aeg SRT uses its preview-visible originals and ignores NNK lane eyes", () => {
-  const { document, segments } = fixture();
+  const { document, translation, template, segments } = fixture();
   document.aeg_show_original = false;
   const previous = docStore.get();
+  translation.text = "{\\b1}译\\h文\\N{\\p1}m 0 0 l 5 5{\\p0}第二行\\n第三行";
   docStore.set({
     segs: [...segments.map((segment, index) => ({ ...segment, t0: index ? 3 : 1, t1: index ? 4 : 2 })),
+      { id: "bound-comment", t0: 4, t1: 5, ja: "", zh: template.text, ass_event_ids: { zh: template.id } },
       { id: "after-video", t0: 11, t1: 12, ja: "", zh: "片尾字幕" }],
     tracks: [{ id: "ocr", name: "文字识别", source: { kind: "screen-text" },
       ja: { hidden: true, style: "Main" }, zh: { hidden: true, style: "CN" }, hja: 24, hzh: 24,
@@ -197,16 +199,40 @@ test("Aeg SRT uses its preview-visible originals and ignores NNK lane eyes", () 
   try {
     assert.equal(buildAegSrt("both", [{ t0: 0, t1: 10 }]),
       "1\n00:00:00,500 --> 00:00:00,750\n识别字\n\n"
-      + "2\n00:00:01,000 --> 00:00:02,000\n译文\n\n");
+      + "2\n00:00:01,000 --> 00:00:02,000\n译 文\n第二行\n第三行\n\n"
+      + "3\n00:00:05,000 --> 00:00:06,000\n生成效果\n\n"
+      + "4\n00:00:07,000 --> 00:00:08,000\n未绑定\n\n");
     assert.equal(buildAegSrt("both", [{ t0: 0, t1: 0.8 }, { t0: 1, t1: 10 }]),
       "1\n00:00:00,500 --> 00:00:00,750\n识别字\n\n"
-      + "2\n00:00:00,800 --> 00:00:01,800\n译文\n\n",
+      + "2\n00:00:00,800 --> 00:00:01,800\n译 文\n第二行\n第三行\n\n"
+      + "3\n00:00:04,800 --> 00:00:05,800\n生成效果\n\n"
+      + "4\n00:00:06,800 --> 00:00:07,800\n未绑定\n\n",
       "SRT applies the same saved cut mapping as ASS and MP4 and still omits hidden originals");
     assert.match(buildAegSrt("zh"), /00:00:11,000 --> 00:00:12,000\n片尾字幕/,
       "complete subtitle output keeps authored events beyond the video duration like the NNK export path");
   } finally {
     docStore.set(previous);
   }
+});
+
+test("Aeg ASS retains empty and undefined Styles while the preview falls back", t => {
+  const { document, original, translation, segments } = fixture();
+  const previous = docStore.get();
+  t.after(() => docStore.set(previous));
+  original.fields.style = "";
+  translation.fields.style = "MissingStyle";
+  docStore.set({
+    assDocument: document, tracks: [], effects: [],
+    segs: segments.map((segment, i) => ({ ...segment, t0: i ? 3 : 1, t1: i ? 4 : 2 })),
+    trackMeta: { name: "默认轨", ja: { hidden: false, style: "Main" }, zh: { hidden: false, style: "CN" } },
+  });
+
+  const inspect = target => importAssDocument(buildAssWithReport(target).ass).events.slice(0, 2)
+    .map(event => [event.fields.style, event.text]);
+  assert.deepEqual(inspect("file"), [["", original.text], ["MissingStyle", translation.text]]);
+  assert.deepEqual(inspect("render"), [["Default", original.text], ["Default", translation.text]]);
+  assert.deepEqual(inspect("file"), [["", original.text], ["MissingStyle", translation.text]],
+    "preview cannot change the next ASS export");
 });
 
 test("Aeg exports flat NNK menu actions using the saved video edit without a range prompt", async () => {

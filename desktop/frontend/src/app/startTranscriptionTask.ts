@@ -22,7 +22,7 @@ export function prepareWorkbenchTask(request: TaskRequest, axis: TaskAxis | null
   };
 }
 
-/** Store the local projection input, then start the provider through the production task route. */
+/** Hand the projection to the same provider call that accepts the task. */
 export async function startTranscriptionTask(
   provider: ExecutionProvider,
   request: TaskRequest,
@@ -34,8 +34,13 @@ export async function startTranscriptionTask(
   const projectionPolicy = submittedEditorMode === "aeg"
     ? await documents.replacementTaskPolicy(videoID, { preserveUserState: false })
     : undefined;
-  const cloud = request.provider === "cloud";
-  if (axis || projectionPolicy || cloud) await documents.setAxis(videoID, axis, projectionPolicy);
-  else await documents.setAxis(videoID, null).catch(() => undefined);
-  return startProviderTask(provider, request, reportStartFailure, cloud ? { bindDocumentAxis: true } : undefined);
+  return startProviderTask(provider, request, reportStartFailure, {
+    axis,
+    ...(projectionPolicy ? {
+      result_mode: projectionPolicy.resultMode,
+      target_document_id: projectionPolicy.targetDocumentID,
+      expected_revision: projectionPolicy.expectedRevision,
+      preserve_user_state: projectionPolicy.preserveUserState,
+    } : {}),
+  });
 }

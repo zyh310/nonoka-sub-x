@@ -733,6 +733,20 @@ func TestSaveDocumentKeepsOnlyWritableFields(t *testing.T) {
 			t.Fatalf("malformed document was accepted: %#v", broken)
 		}
 	}
+	shared := map[string]any{"schema": float64(1), "body_format": "ass", "events": []any{}, "nodes": []any{}}
+	documents.stored["media-1"]["aeg_document"] = shared
+	documents.stored["media-1"]["styles"] = "existing Aeg styles"
+	if _, err := service.SaveDocument("dev.nonoka.hello", "media-1", map[string]any{
+		"rev": float64(7), "subtitles": []any{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if extension, ok := documents.saved["aeg_document"].(map[string]any); !ok || extension["body_format"] != "ass" {
+		t.Fatalf("provider must validate the saved Aeg extension against plugin edits: %#v", documents.saved)
+	}
+	if documents.saved["styles"] != "existing Aeg styles" {
+		t.Fatalf("provider did not receive the carried Style table: %#v", documents.saved)
+	}
 }
 
 func TestExportVideoUsesHostOwnedRangeAndName(t *testing.T) {

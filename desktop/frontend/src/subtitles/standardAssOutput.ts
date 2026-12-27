@@ -69,6 +69,9 @@ function ssaAlignment(value: string): string {
 
 function standardEvent(event: SharedAssEvent): SharedAssEvent {
   const fields = standardFields(ASS_EVENT_FIELDS, event.fields, eventDefaults, { name: "actor" });
+  // AssDialogue::GetEntryData escapes commas in the Style column. Shared rows
+  // can also receive a name containing a line break through a non-ASS source.
+  fields.style = fields.style.replaceAll(",", ";").replace(/[\r\n]/g, "");
   fields.text = event.text;
   return {
     ...event,

@@ -10,7 +10,6 @@ import {
 } from '../../subtitles/sharedDocument.ts';
 import type { SharedAssEvent, SharedSubtitleDocument } from '../../subtitles/sharedDocument.ts';
 import { EFFECT_TEMPLATES } from '../../subtitles/effects.ts';
-import { sharedAssForOutput } from '../../subtitles/sharedOutput.ts';
 import { standardAssOutputDocument } from '../../subtitles/standardAssOutput.ts';
 
 type BoundSegment = SubtitleSegment & {
@@ -242,7 +241,7 @@ export function renderSharedAssWithEffects(
   sheet = composeSheet(sharedAssStylesText(document)),
   options: SharedAssEffectRenderOptions = {},
 ): SharedAssEffectRender {
-  const outputDocument = standardAssOutputDocument(sharedAssForOutput(document, source));
+  const outputDocument = standardAssOutputDocument(document);
   const ambiguousBindings = ambiguousEventBindings(source);
   const { byEvent: bindings, unbound } = lineBindings(source, sheet);
   const events = new Map(outputDocument.events.map(event => [event.id, event]));

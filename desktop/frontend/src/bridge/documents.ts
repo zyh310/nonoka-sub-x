@@ -133,25 +133,6 @@ export const documents = {
         : { kind: "failed", error };
     }
   },
-  /** 记下这次任务要落在哪条轴上；传 null 清掉，免得上一次导入的轴影响下一次转写。 */
-  async setAxis(
-    videoID: string,
-    axis: TaskAxis | null,
-    intent?: TaskProjectionPolicy,
-    taskID?: string,
-  ): Promise<void> {
-    const value = intent ? {
-      kind: "result-policy",
-      axis,
-      result_mode: intent.resultMode,
-      target_document_id: intent.targetDocumentID,
-      expected_revision: intent.expectedRevision,
-      ...(intent.styles === undefined ? {} : { styles: intent.styles }),
-      ...(intent.preserveUserState === undefined ? {} : { preserve_user_state: intent.preserveUserState }),
-      ...(taskID ? { task_id: taskID } : {}),
-    } : axis;
-    await ProviderService.SetDocumentAxis(videoID, value as unknown as Record<string, unknown> | null);
-  },
   /** Update only the durable result decision, leaving a task's imported axis intact. */
   async setResultPolicy(
     videoID: string,

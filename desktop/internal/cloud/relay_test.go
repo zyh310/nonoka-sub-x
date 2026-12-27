@@ -190,6 +190,7 @@ type relayLocal struct {
 	kept       []string
 	syncRead   bool
 	boundAxis  string
+	projection any
 }
 
 func (p *relayLocal) DoJSON(_ context.Context, method, endpoint string, body any, result any) error {
@@ -202,10 +203,19 @@ func (p *relayLocal) DoJSON(_ context.Context, method, endpoint string, body any
 	switch {
 	case method == http.MethodPut && endpoint == "/v1/documents/loc_0123456789ab/axis":
 		axis := body.(map[string]any)["axis"].(map[string]any)
+		if axis["kind"] == "release-task-axis" {
+			if axis["task_id"] != p.boundAxis || p.boundAxis == "" {
+				return fmt.Errorf("released the wrong task's axis: %v", axis)
+			}
+			p.boundAxis = ""
+			p.calls = append(p.calls, "release-axis")
+			return respond(map[string]any{})
+		}
 		if axis["kind"] != "accept-task-axis" {
 			return fmt.Errorf("wrong axis binding: %v", axis)
 		}
 		p.boundAxis, _ = axis["task_id"].(string)
+		p.projection = axis["document_projection"]
 		p.calls = append(p.calls, "bind-axis")
 		return respond(map[string]any{"axis": nil})
 	case method == http.MethodPost && endpoint == "/v1/tasks":
@@ -326,11 +336,11 @@ func TestRelayRecognisesInTheCloudAndContinuesHere(t *testing.T) {
 	local := &relayLocal{}
 	service, backend, _ := newRelayService(t, local)
 	options := map[string]any{
-		"bind_document_axis": true,
-		"target":             "final-srt",
-		"language":           "ja",
-		"knowledge":          "update",
-		"correction":         map[string]any{"enabled": true, "media": "audio", "retrieval": "local", "difficulty": "quality"},
+		"document_projection": map[string]any{"axis": nil, "expected_revision": 7, "result_mode": "replace"},
+		"target":              "final-srt",
+		"language":            "ja",
+		"knowledge":           "update",
+		"correction":          map[string]any{"enabled": true, "media": "audio", "retrieval": "local", "difficulty": "quality"},
 		"diarization": map[string]any{
 			"level": "judge-text",
 		},
@@ -362,10 +372,13 @@ func TestRelayRecognisesInTheCloudAndContinuesHere(t *testing.T) {
 	if diarization, _ := submitted[0]["diarization"].(map[string]any); diarization["level"] != "judge-text" {
 		t.Fatalf("cloud diarization = %#v", submitted[0]["diarization"])
 	}
-	for _, key := range []string{"correction", "knowledge", "knowledge_subjects", "transcription"} {
+	for _, key := range []string{"correction", "knowledge", "knowledge_subjects", "transcription", "document_projection"} {
 		if _, exists := submitted[0][key]; exists {
 			t.Fatalf("cloud request carries %s: %#v", key, submitted[0])
 		}
+	}
+	if projection, ok := local.projection.(map[string]any); !ok || projection["expected_revision"] != 7 {
+		t.Fatalf("provider did not receive the exact launch projection: %#v", local.projection)
 	}
 	// Collected only after the file was on disk and checked.
 	if len(deleted) != 1 || deleted[0] != fmt.Sprintf("job_%024x", 1) {
@@ -833,11 +846,35 @@ func TestRelayRefusesABackendWithAnotherResultFormat(t *testing.T) {
 		extracted = true
 		return os.WriteFile(output, []byte("audio-fixture"), 0o600)
 	}
-	if _, err := service.StartTask("loc_0123456789ab", map[string]any{"target": "raw-srt"}); err == nil || !strings.Contains(err.Error(), "格式") {
+	if _, err := service.StartTask("loc_0123456789ab", map[string]any{"target": "raw-srt", "bind_document_axis": true}); err == nil || !strings.Contains(err.Error(), "格式") {
 		t.Fatalf("StartTask = %v, want the result format refused", err)
 	}
 	if submitted, _, _, _ := backend.snapshot(); len(submitted) != 0 || extracted {
 		t.Fatalf("submitted %v, extracted %v", submitted, extracted)
+	}
+	if local.boundAxis != "" || strings.Join(local.calls, ",") != "bind-axis,release-axis" {
+		t.Fatalf("rejected relay kept its axis binding: %q, calls %v", local.boundAxis, local.calls)
+	}
+}
+
+func TestRelayReleasesAxisWhenTheAcceptedJobCannotBeRecordedLocally(t *testing.T) {
+	local := &relayLocal{}
+	service, backend, root := newRelayService(t, local)
+	service.relayRoot = filepath.Join(root, "occupied-relay-root")
+	if err := os.WriteFile(service.relayRoot, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := service.StartTask("loc_0123456789ab", map[string]any{
+		"target": "raw-srt", "document_projection": map[string]any{"axis": nil},
+	})
+	if err == nil || !strings.Contains(err.Error(), "本机记录任务失败") {
+		t.Fatalf("StartTask = %v, want local relay write failure", err)
+	}
+	if submitted, _, _, _ := backend.snapshot(); len(submitted) != 1 {
+		t.Fatalf("expected the cloud to accept first, got submissions %v", submitted)
+	}
+	if local.boundAxis != "" || strings.Join(local.calls, ",") != "bind-axis,release-axis" {
+		t.Fatalf("failed local relay kept its axis binding: %q, calls %v", local.boundAxis, local.calls)
 	}
 }
 

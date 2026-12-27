@@ -16,7 +16,8 @@ export async function importWorkbenchAxis(media: MediaEntry, source: AxisSource,
   const axis = sourceAxis(source);
   if (mode === "aeg" && source.aeg) {
     const { document, axis: aegAxis, completeOnly } = source.aeg;
-    const complete = prepareAegDirectAssImport(document, aegAxis.forKind(axis.kind).rows, completeOnly);
+    const rows = completeOnly && axis.kind !== "bi" ? [] : aegAxis.forKind(axis.kind).rows;
+    const complete = prepareAegDirectAssImport(document, rows, completeOnly);
     const importRole = axis.kind === "zh" ? "translation" : axis.kind === "ja" ? "original" : undefined;
     const saved = await documents.importAxis({
       ...target, axis: { ...axis, rows: complete.rows, import_role: importRole }, aegDocument: complete.aegDocument,

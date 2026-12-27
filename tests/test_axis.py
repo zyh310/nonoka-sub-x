@@ -373,6 +373,46 @@ class ProviderAxisTests(unittest.TestCase):
         self.provider.set_document_axis("loc_1", {"axis": None})
         self.assertIsNone(self.provider.document_axis("loc_1")["axis"])
 
+    def test_empty_axis_round_trips_without_becoming_an_absent_axis(self) -> None:
+        axis = {"kind": "empty", "filename": "轴.ass", "rows": []}
+        written = self.provider.set_document_axis("loc_1", {"axis": axis})
+        self.assertEqual(written["axis"], axis)
+        self.assertEqual(self.provider.document_axis("loc_1")["axis"], axis)
+
+    def test_releasing_rejected_relay_does_not_touch_the_next_axis_or_its_policy(self) -> None:
+        video_id = "loc_1"
+        failed_id = "rly_" + "a" * 24
+        next_id = "rly_" + "b" * 24
+
+        def stage(start, revision):
+            self.provider.set_document_axis(video_id, {"axis": {
+                "kind": "result-policy", "axis": {"kind": "empty", "rows": [row(start, start + 1)]},
+                "result_mode": "replace", "target_document_id": video_id, "expected_revision": revision,
+            }})
+
+        stage(0, 1)
+        original = self.provider.document_axis(video_id)
+        self.provider.set_document_axis(video_id, {"axis": {
+            "kind": "accept-task-axis", "task_id": failed_id,
+            "document_projection": {"axis": {"kind": "empty", "rows": [row(4, 5)]}},
+        }})
+        self.assertEqual(self.provider.document_axis(video_id), original)
+        self.assertEqual(self.provider._read_accepted_projection(failed_id)["axis"]["rows"], [row(4, 5)])
+        stage(2, 2)
+        pending = self.provider.document_axis(video_id)
+        release = {"axis": {"kind": "release-task-axis", "task_id": failed_id}}
+        self.provider.set_document_axis("loc_other", release)
+        self.assertTrue(self.provider._accepted_projection_path(failed_id).is_file())
+        self.provider.set_document_axis(video_id, release)
+        self.assertFalse(self.provider._accepted_projection_path(failed_id).exists())
+        self.assertEqual(self.provider.document_axis(video_id), pending)
+
+        self.provider.set_document_axis(video_id, {"axis": {"kind": "accept-task-axis", "task_id": next_id}})
+        self.provider.set_document_axis(video_id, release)
+        accepted = self.provider._read_accepted_projection(next_id)
+        self.assertEqual(accepted["axis"]["rows"], [row(2, 3)])
+        self.assertEqual(accepted["intent"]["expected_revision"], 2)
+
     def test_finished_axes_do_not_start_a_task(self) -> None:
         from nonoka_x.local_provider import validate_request
 
@@ -473,15 +513,22 @@ class ProviderAxisTests(unittest.TestCase):
         video_id = "loc_ass_japanese"
         rows = [
             {**row(1, 2, ja="一つ目"), "id": "source-row-1", "source_ass_event_id": "event-1", "source_ass_style": "Blue"},
-            {**row(3, 4, ja="二つ目"), "id": "source-row-2", "source_ass_event_id": "event-2", "source_ass_style": "Red"},
+            {**row(3, 4, ja="二つ目"), "id": "source-row-2", "source_ass_event_id": "event-2", "style": {"ja": ""}},
         ]
         source_styles = (
-            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\n"
-            "Style: Blue,SourceFont,46\nStyle: Red,SourceFont,48\n"
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, VendorFlag\n"
+            "Style: Blue,SourceFont,46,keep-blue\nStyle: Red,SourceFont,48,keep-red\n"
         )
+        self.provider.documents.create(video_id, {
+            "schema": 1, "subtitles": [], "tracks": [],
+            "styles": "[V4+ Styles]\nFormat: Name, Fontname\nStyle: Blue,OldFont\n",
+        })
+        extension = aeg_document_for_rows(rows)
+        extension["events"][1]["ending"] = ""
+        extension["nodes"][1]["ending"] = ""
         self.provider.set_document_axis(video_id, {"axis": {
             "kind": "ja", "aeg_import": True, "rows": rows, "source_styles": source_styles,
-            "aeg_document": aeg_document_for_rows(rows),
+            "aeg_document": extension,
         }})
         artifact_dir = self.provider.root / "axis-artifacts"
         artifact_dir.mkdir()
@@ -526,6 +573,7 @@ class ProviderAxisTests(unittest.TestCase):
             projection_intent={
                 "result_mode": "replace",
                 "target_document_id": video_id,
+                "styles": "[V4+ Styles]\nFormat: Name, Fontname\nStyle: Blue,OldFont\n",
                 "preserve_user_state": False,
             },
         )
@@ -536,12 +584,27 @@ class ProviderAxisTests(unittest.TestCase):
         ])
         self.assertEqual([item["style"] for item in result["subtitles"]], [
             {"ja": "Blue", "zh": "Blue"},
-            {"ja": "Red", "zh": "Red"},
+            {"ja": "", "zh": ""},
         ])
         self.assertEqual([item["id"] for item in result["subtitles"]], ["source-row-1", "source-row-2"])
         self.assertNotIn("ass_document", result, "the generated task result does not write back the source ASS")
         self.assertEqual(result["styles"], source_styles,
                          "Aeg whole replacement carries the input ASS Style table without old policy styles")
+        stored = self.provider.document(video_id)["aeg_document"]
+        by_id = {event["id"]: event for event in stored["events"]}
+        ordered = [by_id[node["eventId"]] for node in stored["nodes"]]
+        self.assertEqual([(event["segment_id"], event["side"]) for event in ordered], [
+            ("source-row-1", "ja"), ("source-row-1", "zh"),
+            ("source-row-2", "ja"), ("source-row-2", "zh"),
+        ])
+        self.assertEqual([event["id"] for event in ordered[::2]], ["event-1", "event-2"])
+        self.assertEqual([node["ending"] for node in stored["nodes"]], ["\n", "\n", "\n", ""])
+        # The plugin host passes the carried extension back to the same save route.
+        before = self.provider.document(video_id)
+        with self.assertRaises(ProviderError) as rejected:
+            self.provider.save_document(video_id, {**before, "subtitles": [before["subtitles"][0]]})
+        self.assertEqual(rejected.exception.code, "invalid_document")
+        self.assertEqual(self.provider.document(video_id), before)
 
     def test_aeg_empty_axis_result_keeps_style_and_native_source_axis_identity(self) -> None:
         video_id = "loc_aeg_empty_identity"

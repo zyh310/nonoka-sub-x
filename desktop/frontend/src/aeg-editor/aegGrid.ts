@@ -5,7 +5,10 @@ import {
   type SharedAssEvent, type SharedSubtitleDocument,
 } from "../subtitles/sharedDocument.ts";
 import type { AegCommandID, AegCommandHandlerRegistration } from "./aegCommands.ts";
-import { aegAssCharacterCount, DEFAULT_AEG_CHARACTER_COUNT_OPTIONS, type AegCharacterCountOptions } from "./aegEventFields.ts";
+import {
+  aegAssCharacterCount, DEFAULT_AEG_CHARACTER_COUNT_OPTIONS, syncAegBilingualTimePairs, type AegCharacterCountOptions,
+} from "./aegEventFields.ts";
+import type { Seg } from "./types.ts";
 
 export type AegGridDocumentCommandID = Extract<AegCommandID,
   "subtitle/insert/before" | "subtitle/insert/after"
@@ -24,6 +27,7 @@ export interface AegGridDocumentCommandOptions {
   videoFrameTime?: number | null;
   /** Current frame's fixed START/END boundaries and physical media/slice limits, in integer milliseconds. */
   videoFrameBounds?: { startMs: number; endMs: number; physicalStartMs: number; physicalEndMs: number } | null;
+  bilingualSegments?: readonly Seg[];
   defaultDurationMs?: number;
 }
 
@@ -31,7 +35,8 @@ export interface AegGridDocumentCommandHost {
   register: (id: AegGridDocumentCommandID, handler: AegCommandHandlerRegistration) => () => void;
   getVideoFrameTime: () => number | null;
   getVideoFrameBounds?: () => { startMs: number; endMs: number; physicalStartMs: number; physicalEndMs: number } | null;
-  beforeCommit: () => void;
+  getBilingualSegments?: () => readonly Seg[];
+  beforeCommit: (snappedDocument?: SharedSubtitleDocument) => void;
   afterCommit: (result: AegGridDocumentCommandResult) => void;
   defaultDurationMs?: number;
 }
@@ -511,7 +516,7 @@ export function runAegGridDocumentCommand(
   document: SharedSubtitleDocument,
   state: AegGridState,
   options: AegGridDocumentCommandOptions = {},
-  beforeCommit: () => void = () => {},
+  beforeCommit: (snappedDocument?: SharedSubtitleDocument) => void = () => {},
 ): AegGridDocumentCommandResult {
   if (!canRunAegGridDocumentCommand(commandID, document, state, options)) return { changed: false };
   if (commandID === "grid/move/up" || commandID === "grid/move/down" || commandID === "grid/swap") {
@@ -526,9 +531,24 @@ export function runAegGridDocumentCommand(
     if (!bounds) return { changed: false };
     const patches = planAegVideoFrameSnap(commandID, document, state, bounds);
     if (!patches?.length) return { changed: false };
-    beforeCommit();
-    for (const patch of patches) updateAssEvent(document, patch.eventID, { fields: patch.fields });
-    return { changed: true, changedEventIDs: patches.map(patch => patch.eventID) };
+    const snappedFields = new Map(patches.map(patch => [patch.eventID, patch.fields]));
+    const staged = { ...document, events: document.events.map(event => ({
+      ...event, fields: { ...event.fields, ...snappedFields.get(event.id) },
+    })) };
+    const snappedIDs = patches.map(patch => patch.eventID);
+    const active = state.activeEventID;
+    const paired = syncAegBilingualTimePairs(staged, options.bilingualSegments ?? [], snappedIDs,
+      active && snappedIDs.includes(active) ? active : "");
+    const changedIDs = new Set([...snappedIDs, ...paired.map(event => event.id)]);
+    const stagedEvents = new Map(staged.events.map(event => [event.id, event]));
+    beforeCommit(staged);
+    for (const event of document.events) {
+      if (!changedIDs.has(event.id)) continue;
+      const snapped = stagedEvents.get(event.id)!;
+      event.fields.start = snapped.fields.start;
+      event.fields.end = snapped.fields.end;
+    }
+    return { changed: true, changedEventIDs: [...changedIDs] };
   }
   const insertion = planAegGridInsert(commandID, document, state, options);
   if (!insertion) return { changed: false };
@@ -553,6 +573,7 @@ export function registerAegGridDocumentCommands(
       const videoTimeInsert = commandID === "subtitle/insert/before/videotime" || commandID === "subtitle/insert/after/videotime";
       const result = runAegGridDocumentCommand(commandID, document, state, {
         ...(videoSnap ? { videoFrameBounds: host.getVideoFrameBounds?.() ?? null } : {}),
+        ...(videoSnap ? { bilingualSegments: host.getBilingualSegments?.() } : {}),
         ...(videoTimeInsert ? { videoFrameTime: host.getVideoFrameTime() } : {}),
         defaultDurationMs: host.defaultDurationMs,
       }, host.beforeCommit);

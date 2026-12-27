@@ -245,23 +245,26 @@ test("帧时间命令通过 Aeg app History 两次 Undo/Redo 同步 ASS 与绑�
     register: (id, handler) => commandModule.registerAegCommandHandler(id, handler),
     getVideoFrameTime: () => null,
     getVideoFrameBounds: () => bounds,
-    beforeCommit: () => { commits++; history.pushHistory(); },
-    afterCommit: result => {
-      const changedIDs = new Set(result.changedEventIDs ?? []);
-      for (const eventID of result.changedEventIDs ?? []) {
-        const event = document.events.find(candidate => candidate.id === eventID);
-        if (event) projection.syncAegBoundSegment(event, false);
-      }
-      if (changedIDs.size) {
-        const changedSegments = projection.allAegSegments().filter(segment =>
-          Object.values(segment.ass_event_ids ?? {}).some(eventID => eventID && changedIDs.has(eventID)));
-        shared.syncNnkProjectionTimes(document, changedSegments);
-      }
+    getBilingualSegments: projection.allAegSegments,
+    beforeCommit: staged => {
+      projection.validateAegFrameSnap(staged);
+      commits++;
+      history.pushHistory();
+    },
+    afterCommit: () => {
       projection.syncAegDocumentToSharedRows();
       docModule.bumpDoc();
     },
   });
   t.after(() => { dispose.forEach(stop => stop()); disposeUndo(); disposeRedo(); });
+
+  const invalidSegment = { ...linkedSegment, id: "duplicate-binding" };
+  initialTracks[0].segs.push(invalidSegment);
+  assert.throws(() => commandModule.executeAegCommand("time/snap/start_video"), /不能关联多个/);
+  assert.equal(commits, 0);
+  assert.equal(shared.exportAssDocument(document), initialAss);
+  assert.deepEqual([linkedSegment.t0, linkedSegment.t1], [1, 1.08]);
+  initialTracks[0].segs.pop();
 
   assert.equal(commandModule.executeAegCommand("time/snap/start_video"), true);
   assert.equal(commits, 1);

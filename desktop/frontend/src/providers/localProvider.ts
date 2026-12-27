@@ -2,6 +2,7 @@ import type {
   ArtifactManifest,
   Capabilities,
   ExecutionProvider,
+  TaskDocumentProjection,
   TaskEventPage,
   TaskRequest,
   TaskListItem,
@@ -66,11 +67,12 @@ export class LocalExecutionProvider implements ExecutionProvider {
     });
   }
 
-  async start(request: TaskRequest): Promise<TaskSnapshot> {
+  async start(request: TaskRequest, projection?: TaskDocumentProjection): Promise<TaskSnapshot> {
     if (request.provider !== "local" || !["local_file", "cloud_stable"].includes(request.source.kind)) {
       throw new TypeError("Local Provider requires a local_file or cloud_stable TaskRequest");
     }
-    return snapshot(await this.bridge.StartTask(request as unknown as Record<string, unknown>));
+    return snapshot(await this.bridge.StartTask(projection ? { ...request, document_projection: projection }
+      : request as unknown as Record<string, unknown>));
   }
 
   async status(taskId: string): Promise<TaskSnapshot> {

@@ -240,7 +240,14 @@ class LocalProviderTests(ProviderFixture):
         request["source"]["video_id"] = video_id
         request["target"] = "final-srt"
         request["axis"] = {"kind": "ja", "rows": [{"t0": 1, "t1": 2, "ja": "甲"}]}
-        with patch.object(provider, "_spawn"):
+        def next_submission(_):
+            provider.set_document_axis(video_id, {"axis": {
+                "kind": "result-policy", "axis": aeg_axis("source-b", "event-b", "乙"),
+                "result_mode": "replace", "target_document_id": video_id,
+                "expected_revision": 99, "preserve_user_state": False,
+            }})
+
+        with patch.object(provider, "_spawn", side_effect=next_submission):
             task = provider.start(request)
 
         task_id = task["task_id"]
@@ -249,11 +256,7 @@ class LocalProviderTests(ProviderFixture):
         self.assertEqual(first_intent["expected_revision"], 7)
         self.assertIs(first_intent["preserve_user_state"], False)
 
-        provider.set_document_axis(video_id, {"axis": {
-            "kind": "result-policy", "axis": aeg_axis("source-b", "event-b", "乙"),
-            "result_mode": "replace", "target_document_id": video_id,
-            "expected_revision": 99, "preserve_user_state": False,
-        }})
+        self.assertEqual(provider.document_axis(video_id)["result_policy"]["expected_revision"], 99)
         provider._set_state(task_id, "failed")
         with patch.object(provider, "_spawn"):
             provider._restart(task_id, {"failed"})
@@ -261,6 +264,20 @@ class LocalProviderTests(ProviderFixture):
         self.assertEqual(provider._task_projection_axis(task_id)["rows"][0]["id"], "source-a")
         retried_intent = json.loads((provider._task_dir(task_id) / "projection-intent.json").read_text("utf-8"))
         self.assertEqual(retried_intent, first_intent)
+        pending = provider.document_axis(video_id)
+        request["axis"]["rows"][0]["ja"] = "丙"
+        request["document_projection"] = {
+            "axis": aeg_axis("source-c", "event-c", "丙"), "result_mode": "replace",
+            "target_document_id": video_id, "expected_revision": 100, "preserve_user_state": False,
+        }
+        with patch.object(provider, "_spawn"):
+            next_task = provider.start(request)
+        next_state = provider._task_projection_state(next_task["task_id"])
+        self.assertEqual(next_state["axis"]["rows"][0]["id"], "source-c")
+        self.assertEqual(next_state["intent"]["expected_revision"], 100)
+        request_path = provider._task_dir(next_task["task_id"]) / "request.json"
+        self.assertNotIn("document_projection", json.loads(request_path.read_text(encoding="utf-8")))
+        self.assertEqual(provider.document_axis(video_id), pending)
 
     def test_aeg_direct_ass_import_commits_shared_rows_on_first_write(self) -> None:
         provider = self.provider()

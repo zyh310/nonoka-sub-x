@@ -65,7 +65,7 @@ import {
 } from "../aegVideoTransport.ts";
 import { aegHotkeyOptionsStore, aegShortcutStore } from "../aegShortcuts.ts";
 import { allAegSegments as allSegments, syncAegAudioTimingToSharedRows, syncAegBoundSegment as syncBoundSegment,
-  syncAegDocumentToSharedRows, syncAegTextChangesToSharedRows } from "../document-adapter.ts";
+  syncAegDocumentToSharedRows, syncAegTextChangesToSharedRows, validateAegFrameSnap } from "../document-adapter.ts";
 import { executeAegStyleToggleCommand, registerAegStyleToggleCommands } from "../aegStyleCommand.ts";
 import { aegBilingualSegmentForEvent, aegSourceReferenceForEvent } from "../aegSourceReference.ts";
 import { aegOriginalsAreVisible, aegOriginalVisibilityProjection } from "../../subtitles/aegOriginalVisibility.ts";
@@ -1571,6 +1571,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
       ...registerAegGridDocumentCommands(document, grid, {
         register: (id, handler) => registerAegCommandHandler(id, handler),
         getVideoFrameTime: getPresentedAegVideoFrameTime,
+        getBilingualSegments: allSegments,
         getVideoFrameBounds: () => {
           if (!aegCommandState("video/play/line").enabled) return null;
           const frameTimes = getAegVideoFrameTimes();
@@ -1579,7 +1580,8 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
           return aegCurrentVideoFrameBounds(frameTimes, getPresentedAegVideoFrameTime(), playStore.get().t,
             currentView.duration, { start: currentView.t0, end: currentView.t1 });
         },
-        beforeCommit: () => {
+        beforeCommit: snapped => {
+          if (snapped) validateAegFrameSnap(snapped);
           previousActiveForGridCommand = grid.activeEventID;
           commitAndFlushText();
           pushHistory();

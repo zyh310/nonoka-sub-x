@@ -2,6 +2,7 @@ import type {
   ArtifactManifest,
   Capabilities,
   ExecutionProvider,
+  TaskDocumentProjection,
   TaskEventPage,
   TaskRequest,
   TaskListItem,
@@ -68,13 +69,13 @@ export class CloudExecutionProvider implements ExecutionProvider {
     });
   }
 
-  async start(request: TaskRequest, launch?: { bindDocumentAxis?: boolean }): Promise<TaskSnapshot> {
+  async start(request: TaskRequest, projection?: TaskDocumentProjection): Promise<TaskSnapshot> {
     if (request.provider !== "cloud" || request.source.kind !== "uploaded_audio") {
       throw new TypeError("Cloud Provider requires an uploaded_audio request");
     }
     const localID = request.source.object_id;
     const options: Record<string, unknown> = { ...request };
-    if (launch?.bindDocumentAxis) options.bind_document_axis = true;
+    if (projection) options.document_projection = projection;
     return snapshot(await this.bridge.startTask(localID, options));
   }
 

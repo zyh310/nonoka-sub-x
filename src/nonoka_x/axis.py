@@ -317,7 +317,7 @@ def normalize_axis(
                         continue
                     if not isinstance(value_for_lang, str) or len(value_for_lang) > 512:
                         raise AxisError(f"axis row {index} has invalid {key}.{lang}")
-                    if value_for_lang or preserve_empty_style:
+                    if value_for_lang or (key == "style" and (preserve_empty_style or aeg_import)):
                         normalized[lang] = value_for_lang
                 if normalized:
                     normalized_row[key] = normalized
@@ -908,11 +908,11 @@ def restore_aeg_ass_source_rows(
             if segment_id in seen:
                 raise AxisError(f"Aeg ASS result duplicated shared source row {segment_id!r}")
             seen.add(segment_id)
-            style = str(source.get("source_ass_style") or "").strip()
-            if not style and isinstance(source.get("style"), Mapping):
-                styles = source["style"]
-                style = str(styles.get("ja") or styles.get("zh") or "").strip()
-            if style:
+            styles = source.get("style")
+            style = styles.get("ja", styles.get("zh")) if isinstance(styles, Mapping) else None
+            if style is None:
+                style = source.get("source_ass_style")
+            if style is not None:
                 segment["style"] = {"ja": style, "zh": style}
     restore(result.get("subtitles"))
     tracks = result.get("tracks")
@@ -984,8 +984,8 @@ def add_aeg_translation_events(
         if isinstance(track, Mapping):
             rows.extend(track.get("segs") or [])
     insert_after: dict[str, list[dict[str, Any]]] = {}
-    existing_node_ids = {
-        node.get("eventId") for node in nodes
+    event_nodes = {
+        node.get("eventId"): node for node in nodes
         if isinstance(node, Mapping) and node.get("kind") == "event"
     }
     additions: list[dict[str, Any]] = []
@@ -1002,15 +1002,14 @@ def add_aeg_translation_events(
         if source is None:
             raise AxisError(f"Aeg translated row {segment_id!r} has no Japanese Event association")
         source_id = source.get("id")
-        if not isinstance(source_id, str) or source_id not in existing_node_ids:
+        if not isinstance(source_id, str) or source_id not in event_nodes:
             raise AxisError(f"Aeg Japanese Event for row {segment_id!r} is absent from document order")
-        source_node = next((node for node in nodes if isinstance(node, Mapping)
-                            and node.get("kind") == "event" and node.get("eventId") == source_id), None)
-        source_ending = source_node.get("ending") if isinstance(source_node, Mapping) else source.get("ending")
+        source_node = event_nodes[source_id]
+        source_ending = source_node.get("ending", source.get("ending"))
         if not isinstance(source_ending, str) or not source_ending:
             if isinstance(source_node, dict):
                 source_node["ending"] = "\n"
-            source_ending = "\n"
+            source_ending = "" if source_ending == "" else "\n"
         seed = hashlib.sha256((segment_id + "\0zh").encode("utf-8")).hexdigest()[:24]
         event_id = f"nnk-zh-{seed}"
         suffix = 2
@@ -1019,6 +1018,7 @@ def add_aeg_translation_events(
             suffix += 1
         event = copy.deepcopy(dict(source))
         event["id"] = event_id
+        event["ending"] = source_ending
         event["segment_id"] = segment_id
         event["side"] = "zh"
         fields = event.get("fields")

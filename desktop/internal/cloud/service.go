@@ -428,6 +428,8 @@ func (s *Service) StartTask(localID string, options map[string]any) (result map[
 	}
 	bindDocumentAxis := boolOption(options, "bind_document_axis", false)
 	delete(options, "bind_document_axis")
+	projection, carriesProjection := options["document_projection"]
+	delete(options, "document_projection")
 	// A source-text axis is already the recognition result, so a relay would
 	// have nothing to send the cloud. The backend refuses it too; saying so here
 	// spares the upload.
@@ -449,10 +451,26 @@ func (s *Service) StartTask(localID string, options map[string]any) (result map[
 	if err != nil {
 		return nil, err
 	}
-	if bindDocumentAxis {
-		payload := map[string]any{"axis": map[string]any{"kind": "accept-task-axis", "task_id": id}}
+	if bindDocumentAxis || carriesProjection {
+		axisEndpoint := "/v1/documents/" + localID + "/axis"
+		defer func() {
+			if err == nil {
+				return
+			}
+			// A failed Start has no registered local relay that can use this binding.
+			payload := map[string]any{"axis": map[string]any{"kind": "release-task-axis", "task_id": id}}
+			var released map[string]any
+			if releaseErr := s.provider.DoJSON(context.Background(), http.MethodPut, axisEndpoint, payload, &released); releaseErr != nil {
+				err = errors.Join(err, fmt.Errorf("清理未启动任务的字幕轴失败：%w", releaseErr))
+			}
+		}()
+		binding := map[string]any{"kind": "accept-task-axis", "task_id": id}
+		if carriesProjection {
+			binding["document_projection"] = projection
+		}
+		payload := map[string]any{"axis": binding}
 		var accepted map[string]any
-		if err := s.provider.DoJSON(context.Background(), http.MethodPut, "/v1/documents/"+localID+"/axis", payload, &accepted); err != nil {
+		if err := s.provider.DoJSON(context.Background(), http.MethodPut, axisEndpoint, payload, &accepted); err != nil {
 			return nil, fmt.Errorf("保存云端任务字幕轴失败：%w", err)
 		}
 	}

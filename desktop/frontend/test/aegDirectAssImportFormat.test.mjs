@@ -8,6 +8,8 @@ import { createAssAxisSource, taskAxisForRequest } from "../src/subtitles/assAxi
 import { findAegDefinedStyleName } from "../src/aeg-editor/aegEventFields.ts";
 import { packSeg } from "../src/editor/store/saveStore.ts";
 import { exportAssDocument, importAssDocument, setAssEventOrder, sharedSegmentIDForAssEvent } from "../src/subtitles/sharedDocument.ts";
+import { fileURLToPath } from "node:url";
+import { createFrontendSsrServer } from "./helpers/viteSsr.mjs";
 
 const sourceText = [
   "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1280", "PlayResY: 720", "",
@@ -34,6 +36,66 @@ function editDocument(prepared) {
     projection: { schema: 1, mode: "final" },
   };
 }
+
+test("workbench complete import keeps the identified bilingual pair with karaoke and template Events", async t => {
+  const server = await createFrontendSsrServer(t, { root: fileURLToPath(new URL("..", import.meta.url)) });
+  const { readAxisSource } = await server.ssrLoadModule("/src/components/AssImportDialog.tsx");
+  const { importWorkbenchAxis } = await server.ssrLoadModule("/src/app/importWorkbenchAxis.ts");
+  const { documents } = await server.ssrLoadModule("/src/bridge/documents.ts");
+  const ass = sourceText.replace("{\\b1}強調{\\b0}", "{\\k20}強調") + [
+    "Dialogue: 0,0:00:03.00,0:00:04.00,CN,,0,0,0,,请打开门",
+    "Dialogue: 0,0:00:04.00,0:00:05.00,CN,,0,0,0,,早上好",
+    "Dialogue: 0,0:00:05.00,0:00:06.00,CN,,0,0,0,,今天下雨了",
+    "Dialogue: 0,0:00:06.005,0:00:07.00,CN,,0,0,0,,保留非标准时间行",
+  ].join("\n");
+  const file = new File([ass], "sample.ass");
+  const source = await readAxisSource(file, "aeg");
+  assert.equal(source.aeg.completeOnly, true);
+  assert.equal(source.aeg.axis.nativeParse.kind, "zh", "the whole-file ratio misses this clear pair");
+  const native = await readAxisSource(file, "nnk");
+  assert.ok(native.parse.parts.flat().includes("保留非标准时间行"));
+  let initial;
+  t.mock.method(documents, "importAxis", async input => {
+    initial = structuredClone(input);
+    return editDocument({ rows: input.axis.rows, styles: input.styles, aegDocument: input.aegDocument });
+  });
+  const { document } = await importWorkbenchAxis({ id: "loc_aeg_import", title: "sample", sourcePath: "test.mp4" }, source, "aeg");
+  assert.equal(initial.axis.kind, "bi");
+  assert.equal(initial.axis.import_role, undefined);
+  assert.equal(document.subtitles.length, 4);
+  assert.equal(document.subtitles[0].ja, "原文の{\\k20}強調");
+  assert.equal(document.subtitles[0].zh, "中文字幕");
+  const aeg = buildAegSharedDocument(document).document;
+  assert.equal(aeg.events.length, 8);
+  assert.equal(aeg.events[0].kind, "Comment");
+  assert.equal(aeg.events[3].fields.effect, "fx");
+  assert.equal(aeg.events[7].fields.start, "0:00:06.005");
+  assert.equal(document.aeg_document.events[7].segment_id, undefined);
+});
+
+test("opening an NNK row with punctuation in its Style keeps the shared body intact", () => {
+  const style = "Line,Break\nStyle";
+  const edit = { ...editDocument({ rows: [{ id: "row", t0: 1, t1: 2, ja: "", zh: "字幕", style: { zh: style } }],
+    styles: "", aegDocument: undefined }) };
+  const { document } = buildAegSharedDocument(edit);
+  assert.deepEqual(document.events.map(event => [event.fields.style, event.text]), [[style, "字幕"]]);
+  edit.aeg_document = saveAegDocumentExtension(document, edit);
+  assert.equal(edit.subtitles[0].style.zh, style);
+});
+
+test("changing an existing ASS style to another undefined name or an empty name preserves the field", () => {
+  const source = importAssDocument(sourceText.replace(",CN,Speaker", ",Missing,Speaker"));
+  const edit = editDocument(prepareAegDirectAssImport(source, createAssAxisSource(source).forKind("bi").rows));
+  const { document } = buildAegSharedDocument(edit);
+  const translation = document.events.find(event => event.text === "中文字幕");
+  for (const name of ["StillMissing", ""]) {
+    translation.fields.style = name;
+    edit.aeg_document = saveAegDocumentExtension(document, edit);
+    assert.equal(edit.subtitles[0].style.zh, name);
+    const { document: reopened } = buildAegSharedDocument(structuredClone(edit));
+    assert.equal(reopened.events.find(event => event.id === translation.id).fields.style, name);
+  }
+});
 
 test("default-Aeg direct import writes one shared ASS body and reopens edited rows", () => {
   const source = importAssDocument(sourceText);
