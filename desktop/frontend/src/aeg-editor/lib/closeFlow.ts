@@ -1,22 +1,26 @@
 import { backHome, captureEditorSession, isCurrentEditorSession } from "../session.ts";
-import { flushSave, saveStore } from "../store/saveStore.ts";
+import { flushSave, saveStore, suspendAutosave } from "../store/saveStore.ts";
 import { modalStore, toast } from "../store/uiStore.ts";
 import { desktopWindows } from "../../bridge/windows.ts";
 
-let pendingOpen: (() => void) | undefined;
+let pendingOpen: ((resumeAutosave: () => void) => void) | undefined;
+let resumeAfterPrompt: (() => void) | undefined;
 
-export function beforeOpeningBackup(open: () => void) {
+export function beforeOpeningBackup(open: (resumeAutosave: () => void) => void) {
   const state = saveStore.get();
-  if (!state.dirty && !state.saving && !state.conflicted) return open();
+  if (!state.dirty && !state.saving && !state.conflicted) return open(suspendAutosave());
   pendingOpen = open;
   showClosePrompt();
 }
 
 function finishClose() {
-  const next = pendingOpen ?? backHome;
+  const next = pendingOpen;
+  const resume = resumeAfterPrompt;
   pendingOpen = undefined;
+  resumeAfterPrompt = undefined;
   modalStore.set({ closeOpen: false });
-  next();
+  if (next) next(resume ?? suspendAutosave());
+  else backHome();
 }
 
 let closeRequestGeneration = 0;
@@ -35,11 +39,14 @@ function showClosePrompt() {
   }
   if (modalStore.get().closeOpen) return;
   closeRequestGeneration++;
+  resumeAfterPrompt = suspendAutosave();
   modalStore.set({ closeOpen: true });
 }
 
 export function cancelClose() {
   pendingOpen = undefined;
+  resumeAfterPrompt?.();
+  resumeAfterPrompt = undefined;
   closeRequestGeneration++;
   modalStore.set({ closeOpen: false });
   void desktopWindows.cancelQuit();

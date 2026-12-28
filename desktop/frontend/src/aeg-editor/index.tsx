@@ -19,6 +19,7 @@ import { runAegBootSequence } from "./lib/boot.ts";
 import { cancelAegProxySwitch, handleAegProxyProgress, handleAegProxyResult } from "./lib/videoSource.ts";
 import { useAegShortcuts } from "./hooks/useAegShortcuts.ts";
 import { modalStore } from "./store/uiStore.ts";
+import { startAutosave } from "./store/saveStore.ts";
 import "../ui/editor-window.css";
 import "./Editor.css";
 
@@ -62,6 +63,8 @@ export function AegEditorWindow(props: AegEditorWindowProps) {
     void runAegBootSequence(error => setBootError(error instanceof Error ? error.message : String(error)), controller.signal);
     return () => controller.abort();
   }, [documentID, props.media.id]);
+
+  useEffect(() => startAutosave(), [documentID, props.media.id]);
 
   useEffect(() => () => {
     resetAegSubtitlePreviewStartup();

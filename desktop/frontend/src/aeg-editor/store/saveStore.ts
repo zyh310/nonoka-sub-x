@@ -49,11 +49,13 @@ export function markBackupDraft(current: EditDocument, draft: EditDocument, hydr
 let editGeneration = 0;
 let activeSave: { identity: ReturnType<typeof captureEditorSession>; promise: Promise<SaveResult> } | null = null;
 let saveTimer: ReturnType<typeof setInterval> | undefined;
+const autosaveSuspensions = new Set<symbol>();
 
 const setStateText = (stateText: string, stateCls: AegSaveState["stateCls"] = "") => saveStore.set({ stateText, stateCls });
 export const setLoadedState = () => { saveStore.set({ dirty: false, saving: false, conflicted: false }); setStateText("已加载"); };
 export function resetSaveSession() {
   backupCurrent = null;
+  autosaveSuspensions.clear();
   editGeneration = 0;
   activeSave = null;
   saveStore.set({ dirty: false, saving: false, conflicted: false, stateText: "正在加载", stateCls: "" });
@@ -179,8 +181,26 @@ export async function manualSave(): Promise<SaveResult> {
   return flushSave();
 }
 
-export function startAutosave(ms: number) {
+// Closing prompts and backup opening can overlap. Each releases only its own pause.
+export function suspendAutosave() {
+  const suspension = Symbol();
+  autosaveSuspensions.add(suspension);
+  return () => { autosaveSuspensions.delete(suspension); };
+}
+
+const AUTOSAVE_MS = 5 * 60 * 1000;
+
+export function startAutosave(ms = AUTOSAVE_MS) {
   clearInterval(saveTimer);
-  saveTimer = setInterval(() => { const state = saveStore.get(); if (!backupCurrent && state.dirty && !state.saving && !state.conflicted) void doSave(); }, ms);
-  return () => clearInterval(saveTimer);
+  const identity = captureEditorSession();
+  const timer = setInterval(() => {
+    if (saveTimer !== timer || !isCurrentEditorSession(identity)) return;
+    const state = saveStore.get();
+    if (!autosaveSuspensions.size && !backupCurrent && state.dirty && !state.saving && !state.conflicted) void doSave();
+  }, ms);
+  saveTimer = timer;
+  return () => {
+    clearInterval(timer);
+    if (saveTimer === timer) saveTimer = undefined;
+  };
 }

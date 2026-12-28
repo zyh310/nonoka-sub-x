@@ -88,7 +88,7 @@ export function BackupDialog() {
   function open() {
     if (!selected) return;
     dialog.current?.close();
-    beforeOpeningBackup(() => {
+    beforeOpeningBackup(resumeAutosave => {
       setOpening(true);
       dialog.current?.showModal();
       const id = file.document_id;
@@ -101,6 +101,7 @@ export function BackupDialog() {
         await desktopWindows.switchAegDraft(from, id, draft);
         window.location.replace("?id=" + encodeURIComponent(id) + "&draft=" + Date.now() + "#backup");
       })().catch(error => {
+        resumeAutosave();
         setOpening(false);
         dialog.current?.close();
         toast("打开备份失败，" + String(error), true);
