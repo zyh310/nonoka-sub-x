@@ -1,8 +1,10 @@
 import type { SharedAssEvent, SharedSubtitleDocument } from "../../subtitles/sharedDocument.ts";
+import type { AegInactiveLineMode } from "../aegAudioOptions.ts";
 import { parseAegAssTime } from "../aegWorkspace.ts";
 import type { AudioVisualState } from "../../audio/types.ts";
 
 export type AegAudioVisualState = AudioVisualState;
+const stylePriority: Record<AegAudioVisualState, number> = { normal: 0, inactive: 1, selected: 2, primary: 3 };
 
 export interface AegAudioLayerRange {
   eventID: string;
@@ -38,33 +40,60 @@ function rangeFor(event: SharedAssEvent, override?: { start: number; end: number
   return { start: Math.min(start, end), end: Math.max(start, end) };
 }
 
-/**
- * Build the visible timing styles from Aegisub 3.4.2's dialogue controller.
- * Its Windows defaults show every non-active Dialogue (mode 3), exclude
- * inactive Comments, but keep an active or explicitly selected Comment.
- */
+export function aegAudioInactiveEventIDs(
+  document: SharedSubtitleDocument,
+  activeEventID: string | null,
+  selectedEventIDs: ReadonlySet<string>,
+  visibleEventIDs: ReadonlySet<string>,
+  mode: AegInactiveLineMode,
+  includeComments: boolean,
+): ReadonlySet<string> {
+  if (mode === "none") return new Set();
+  const events = orderedEvents(document).filter(event => visibleEventIDs.has(event.id));
+  const canShow = (event: SharedAssEvent) => includeComments || event.kind === "Dialogue";
+  const isInactive = (event: SharedAssEvent) => event.id !== activeEventID && !selectedEventIDs.has(event.id);
+  if (mode === "all") {
+    return new Set(events.filter(event => canShow(event) && isInactive(event)).map(event => event.id));
+  }
+
+  const activeIndex = events.findIndex(event => event.id === activeEventID);
+  if (activeIndex < 0) return new Set();
+  // Aeg resolves the neighbours before rejecting selected lines.
+  const previous = events.slice(0, activeIndex).findLast(canShow);
+  const next = mode === "previous-and-next" ? events.slice(activeIndex + 1).find(canShow) : undefined;
+  const ids = new Set<string>();
+  if (previous && isInactive(previous)) ids.add(previous.id);
+  if (next && isInactive(next)) ids.add(next.id);
+  return ids;
+}
+
+interface AegAudioRenderOptions {
+  visible: { start: number; end: number };
+  keyframes: readonly number[];
+  inactiveEventIDs: ReadonlySet<string>;
+  karaokeMode: boolean;
+  showSeconds: boolean;
+  activeDraft?: { start: number; end: number };
+  draftByEventID?: ReadonlyMap<string, { start: number; end: number }>;
+}
+
 export function buildAegAudioRenderPlan(
   document: SharedSubtitleDocument,
   activeEventID: string | null,
   selectedEventIDs: ReadonlySet<string>,
-  visible: { start: number; end: number },
-  keyframes: readonly number[],
-  activeDraft?: { start: number; end: number },
-  draftByEventID?: ReadonlyMap<string, { start: number; end: number }>,
+  { visible, keyframes, inactiveEventIDs, karaokeMode, showSeconds, activeDraft, draftByEventID }: AegAudioRenderOptions,
 ): AegAudioRenderPlan {
-  const events = orderedEvents(document);
-  const active = events.find(event => event.id === activeEventID);
   const ranges: AegAudioLayerRange[] = [];
   const lineMarkers: AegAudioLineMarker[] = [];
 
-  for (const event of events) {
+  for (const event of orderedEvents(document)) {
     let state: AegAudioLayerRange["state"] | null = null;
-    if (event.id === active?.id) state = "primary";
-    else if (selectedEventIDs.has(event.id)) state = "selected";
-    else if (event.kind === "Dialogue") state = "inactive";
+    if (event.id === activeEventID) state = "primary";
+    else if (!karaokeMode && selectedEventIDs.has(event.id)) state = "selected";
+    else if (!karaokeMode && inactiveEventIDs.has(event.id)) state = "inactive";
     if (!state) continue;
 
-    const draft = draftByEventID?.get(event.id) ?? (event.id === active?.id ? activeDraft : undefined);
+    const draft = draftByEventID?.get(event.id) ?? (event.id === activeEventID ? activeDraft : undefined);
     const range = rangeFor(event, draft);
     const start = Math.max(visible.start, range.start);
     const end = Math.min(visible.end, range.end);
@@ -77,21 +106,17 @@ export function buildAegAudioRenderPlan(
     }
   }
 
-  lineMarkers.sort((left, right) => left.time - right.time || left.eventID.localeCompare(right.eventID)
-    || (left.edge === right.edge ? 0 : left.edge === "start" ? -1 : 1));
+  lineMarkers.sort((left, right) => left.time - right.time || stylePriority[left.state] - stylePriority[right.state]);
 
   const visibleKeyframes = [...new Set(keyframes.filter(Number.isFinite))]
     .filter(time => time >= visible.start && time <= visible.end)
     .sort((left, right) => left - right);
 
-  return {
-    ranges,
-    lineMarkers,
-    // SecondsMarkerProvider is enabled by default and paints dotted full-height lines.
-    secondMarkers: Array.from({ length: Math.max(0, Math.ceil(visible.end) - Math.ceil(visible.start)) }, (_, index) => Math.ceil(visible.start) + index)
-      .filter(time => time < visible.end),
-    keyframes: visibleKeyframes,
-  };
+  const secondMarkers: number[] = [];
+  if (!karaokeMode && showSeconds) {
+    for (let time = Math.ceil(visible.start); time < visible.end; time += 1) secondMarkers.push(time);
+  }
+  return { ranges, lineMarkers, secondMarkers, keyframes: visibleKeyframes };
 }
 
 /** Keep playback ticks out of the memoized base-layer plan so animation does not repaint the spectrum. */
@@ -102,9 +127,8 @@ export function aegAudioVisiblePlayhead(time: number, visible: { start: number; 
 /** Match AudioStyleRangeMerger: Primary overrides Selected, which overrides Inactive. */
 export function aegAudioVisualStateAt(ranges: readonly AegAudioLayerRange[], time: number): AegAudioVisualState {
   let state: AegAudioVisualState = "normal";
-  const priority: Record<AegAudioVisualState, number> = { normal: 0, inactive: 1, selected: 2, primary: 3 };
   for (const range of ranges) {
-    if (time >= range.start && time < range.end && priority[range.state] > priority[state]) state = range.state;
+    if (time >= range.start && time < range.end && stylePriority[range.state] > stylePriority[state]) state = range.state;
   }
   return state;
 }

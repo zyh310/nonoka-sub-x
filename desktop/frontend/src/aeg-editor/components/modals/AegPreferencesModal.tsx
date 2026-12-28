@@ -1,5 +1,6 @@
 import { Browser } from "@wailsio/runtime";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { CustomSelect, type SelectOption } from "../../../components/CustomSelect.tsx";
 import {
   AEG_COMMANDS,
   aegCommandDescription,
@@ -21,7 +22,9 @@ import {
   type AegPreferencesDraft,
 } from "../../aegPreferences.ts";
 import { findAegShortcutConflicts } from "../../aegShortcuts.ts";
-import { MAX_AEG_AUDIO_LEAD_MS, MIN_AEG_AUDIO_LEAD_MS, parseAegAudioLeadMilliseconds } from "../../aegAudioOptions.ts";
+import {
+  MAX_AEG_AUDIO_LEAD_MS, MIN_AEG_AUDIO_LEAD_MS, parseAegAudioLeadMilliseconds, type AegInactiveLineMode,
+} from "../../aegAudioOptions.ts";
 import { modalStore } from "../../store/uiStore.ts";
 
 interface NavigationPage {
@@ -113,12 +116,12 @@ function AegInterfacePreferencesPage({ draft, updateDraft }: { draft: AegPrefere
           const syntaxHighlightEnabled = event.currentTarget.checked;
           updateDraft(current => ({ ...current, syntaxHighlightEnabled }));
         }} />启用语法高亮</label>
-      <small>修改在应用前只保留为草稿。</small>
     </fieldset>
     <fieldset className="aeg-preference-fieldset">
       <legend>字符计数</legend>
       <label className="aeg-preference-number">每行字符上限
-        <input aria-label="每行字符上限" type="number" min="0" max="1000" step="1" value={draft.characterOptions.limit}
+        <input aria-label="每行字符上限" aria-describedby="aeg-character-limit-hint"
+          type="number" min="0" max="1000" step="1" value={draft.characterOptions.limit}
           onChange={event => {
             const value = event.currentTarget.valueAsNumber;
             if (Number.isInteger(value) && value >= 0 && value <= 1000) {
@@ -126,6 +129,7 @@ function AegInterfacePreferencesPage({ draft, updateDraft }: { draft: AegPrefere
             }
           }} />
       </label>
+      <small id="aeg-character-limit-hint">0 关闭超限警示</small>
       <label className="aeg-preference-checkbox"><input type="checkbox" checked={draft.characterOptions.ignoreWhitespace}
         onChange={event => {
           const ignoreWhitespace = event.currentTarget.checked;
@@ -136,10 +140,24 @@ function AegInterfacePreferencesPage({ draft, updateDraft }: { draft: AegPrefere
           const ignorePunctuation = event.currentTarget.checked;
           updateDraft(current => ({ ...current, characterOptions: { ...current.characterOptions, ignorePunctuation } }));
         }} />忽略标点</label>
-      <small>范围 0–1000；0 关闭超限警示。修改在应用前只保留为草稿。</small>
     </fieldset>
   </>;
 }
+
+const inactiveLineChoices: readonly SelectOption<AegInactiveLineMode>[] = [
+  { value: "none", label: "不显示" },
+  { value: "previous", label: "显示上一行" },
+  { value: "previous-and-next", label: "显示上一行和下一行" },
+  { value: "all", label: "显示全部" },
+];
+
+const audioDisplayCheckboxes = [
+  ["showDialogueKeyframes", "对白模式下显示关键帧"],
+  ["showKaraokeKeyframes", "卡拉 OK 模式下显示关键帧"],
+  ["showCursorTime", "显示光标所指的时间"],
+  ["showVideoPosition", "视频位置"],
+  ["showSeconds", "秒刻度线"],
+] as const;
 
 function AegAudioPreferencesPage({ draft, updateDraft }: { draft: AegPreferencesDraft; updateDraft: DraftUpdate }) {
   const [leadInputValues, setLeadInputValues] = useState(() => ({
@@ -174,9 +192,16 @@ function AegAudioPreferencesPage({ draft, updateDraft }: { draft: AegPreferences
       onChange={event => updateLeadInput(field, event.currentTarget.value)}
       onBlur={() => commitLeadInput(field)} />
   </label>;
+  const checkbox = (field: "includeInactiveComments" | typeof audioDisplayCheckboxes[number][0], label: string) =>
+    <label key={field} className="aeg-preference-checkbox">
+      <input type="checkbox" checked={draft.audioOptions[field]} onChange={event => {
+        const checked = event.currentTarget.checked;
+        updateDraft(current => ({ ...current, audioOptions: { ...current.audioOptions, [field]: checked } }));
+      }} />{label}
+    </label>;
 
   return <>
-  <fieldset className="aeg-preference-fieldset aeg-audio-preference-fieldset">
+  <fieldset className="aeg-preference-fieldset">
     <legend>选项</legend>
     <label className="aeg-preference-checkbox aeg-audio-snap-enabled"><input type="checkbox" aria-label="默认吸附标记" checked={draft.audioOptions.snapEnabled}
       onChange={event => {
@@ -201,15 +226,19 @@ function AegAudioPreferencesPage({ draft, updateDraft }: { draft: AegPreferences
           }
         }} />
     </label>
-    <small>吸附距离 0–25 px，开始提前与结束延后时长各为 0–36000 ms；按住 Shift 可临时反转吸附。修改在应用前只保留为草稿。</small>
+    <div className="aeg-preference-choice">
+      <span>显示非活动行</span>
+      <CustomSelect compact ariaLabel="显示非活动行" options={inactiveLineChoices}
+        value={draft.audioOptions.inactiveLineMode}
+        onChange={inactiveLineMode => updateDraft(current => ({
+          ...current, audioOptions: { ...current.audioOptions, inactiveLineMode },
+        }))} />
+    </div>
+    {checkbox("includeInactiveComments", "包括非活动注释行")}
   </fieldset>
-  <fieldset className="aeg-preference-fieldset">
+  <fieldset className="aeg-preference-fieldset aeg-audio-display-preferences">
     <legend>显示</legend>
-    <label className="aeg-preference-checkbox"><input type="checkbox" aria-label="视频位置" checked={draft.audioOptions.showVideoPosition}
-      onChange={event => {
-        const showVideoPosition = event.currentTarget.checked;
-        updateDraft(current => ({ ...current, audioOptions: { ...current.audioOptions, showVideoPosition } }));
-      }} />视频位置</label>
+    {audioDisplayCheckboxes.map(([field, label]) => checkbox(field, label))}
   </fieldset>
   </>;
 }
@@ -223,7 +252,7 @@ function AegVideoPreferencesPage({ draft, updateDraft }: { draft: AegPreferences
         const subtitleSyncEnabled = event.currentTarget.checked;
         updateDraft(current => ({ ...current, videoOptions: { ...current.videoOptions, subtitleSyncEnabled } }));
       }} />选择行时定位视频到字幕开始时间</label>
-    <small>活动字幕行变化时，停止视频并定位到该行开始时间。修改在应用前只保留为草稿。</small>
+    <small>活动字幕行变化时，停止视频并定位到该行开始时间。</small>
   </fieldset>;
 }
 
@@ -656,6 +685,7 @@ export function AegPreferencesModal() {
       return;
     }
     if (event.key === "Escape") {
+      if (event.defaultPrevented) return;
       event.preventDefault();
       close();
       return;
@@ -681,7 +711,7 @@ export function AegPreferencesModal() {
           {currentPage.content === "interface"
             ? <AegInterfacePreferencesPage draft={draft} updateDraft={setDraft} />
             : currentPage.content === "audio"
-              ? <AegAudioPreferencesPage draft={draft} updateDraft={setDraft} />
+              ? open && <AegAudioPreferencesPage draft={draft} updateDraft={setDraft} />
             : currentPage.content === "video"
               ? <AegVideoPreferencesPage draft={draft} updateDraft={setDraft} />
             : <HotkeysPage key={dialogSession} draft={draft} updateDraft={setDraft} onEditingChange={setHotkeyEditActive} />}

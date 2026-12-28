@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { mediaLibrary, type AudioSpectrumResult, type AudioWaveformResult } from "../../bridge/library.ts";
 import { saveAegAudioClip } from "../../bridge/aegAudio.ts";
-import { aegAudioVisiblePlayhead, aegAudioVisualStateAt, buildAegAudioRenderPlan } from "../lib/aegAudioLayers.ts";
+import { aegAudioInactiveEventIDs, aegAudioVisiblePlayhead, aegAudioVisualStateAt, buildAegAudioRenderPlan } from "../lib/aegAudioLayers.ts";
 import {
   aegVerticalGain,
 } from "../../audio/aegAudioRendering.ts";
@@ -322,17 +322,23 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
     menu.querySelector<HTMLButtonElement>("[role=\"menuitemradio\"]")?.focus();
   }, [karaokeTagMenu]);
   const frameTableMatches = frameIndex.mediaID === mediaID && frameIndex.sourceRevision === sourceRevision;
-  const keyframes = frameTableMatches ? frameIndex.audioKeyframeMarkers : [];
   setAegAudioEditingRange(document, state, editingBounds, visibleEventIDs);
-  state.subtitleBoundaries = aegAudioEventsInRange(document, editingBounds, visibleEventIDs)
-    .filter(event => event.id !== state.activeEventID && (event.kind === "Dialogue" || selectedEventIDs.has(event.id)))
-    .flatMap(event => [parseAegAssTime(event.fields.start), parseAegAssTime(event.fields.end)])
-    .filter(Number.isFinite);
   if (state.activeEventID !== activeEventID) {
     const visibleBeforeFollow = resolveAegAudioViewport(state, duration, aegHorizontalZoomFactor(horizontalZoom),
       { viewportWidth: width, bounds: editingBounds });
     setAegAudioActiveLine(document, state, activeEventID, visibleBeforeFollow);
   }
+  const inactiveEventIDs = useMemo(() => aegAudioInactiveEventIDs(document, state.activeEventID, selectedEventIDs, visibleEventIDs,
+    audioOptions.inactiveLineMode, audioOptions.includeInactiveComments),
+  [document, documentVersion, state.activeEventID, selectedEventKey, visibleEventIDs,
+    audioOptions.inactiveLineMode, audioOptions.includeInactiveComments]);
+  const timingEvents = useMemo(() => aegAudioEventsInRange(document, { start: t0, end: t1 }, visibleEventIDs)
+    .filter(event => event.id === state.activeEventID || selectedEventIDs.has(event.id) || inactiveEventIDs.has(event.id)),
+  [document, documentVersion, t0, t1, visibleEventIDs, state.activeEventID, selectedEventKey, inactiveEventIDs]);
+  state.subtitleBoundaries = timingEvents
+    .filter(event => event.id !== state.activeEventID)
+    .flatMap(event => [parseAegAssTime(event.fields.start), parseAegAssTime(event.fields.end)])
+    .filter(Number.isFinite);
   useEffect(() => {
     if (!karaokeMode) return;
     if (!activeKaraokeEvent || !karaokeTargetEditable) {
@@ -350,6 +356,9 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
   const currentAudioMarkers = state.activeEventID ? state.draft : null;
   const visibleKaraokeDraft = karaokeMode && karaokeTargetEventID === activeEventID && karaokeTargetEditable
     ? karaokeDraft : null;
+  const showKeyframes = visibleKaraokeDraft ? audioOptions.showKaraokeKeyframes : audioOptions.showDialogueKeyframes;
+  const keyframes = hasVideoSource && frameTimesReady && frameTableMatches && showKeyframes
+    ? frameIndex.audioKeyframeMarkers : null;
   const selectedKaraokeSyllable = visibleKaraokeDraft?.syllables[karaokeSelectedIndex] ?? null;
   const karaokeTagTypeSelection = visibleKaraokeDraft?.syllables.length
     ? visibleKaraokeDraft.syllables.every(syllable => syllable.tagType === visibleKaraokeDraft.syllables[0].tagType)
@@ -766,10 +775,13 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
   }, [mediaID, sourceRevision, range.start, range.duration, view, width, t0, t1]);
   useEffect(() => () => spectrumBuffer.dispose(), [spectrumBuffer]);
 
-  const renderPlan = useMemo(() => buildAegAudioRenderPlan(document, state.activeEventID, selectedEventIDs,
-    range, keyframes, state.draft, state.draftByEventID),
+  const renderPlan = useMemo(() => buildAegAudioRenderPlan(document, state.activeEventID, selectedEventIDs, {
+    visible: range, keyframes: keyframes ?? [], inactiveEventIDs,
+    karaokeMode: visibleKaraokeDraft !== null, showSeconds: audioOptions.showSeconds,
+    activeDraft: state.draft, draftByEventID: state.draftByEventID,
+  }),
   [document, documentVersion, state.activeEventID, selectedEventKey, range.start, range.end, revision,
-    frameIndex.revision, mediaID, sourceRevision]);
+    keyframes, inactiveEventIDs, visibleKaraokeDraft !== null, audioOptions.showSeconds]);
   const videoPosition = hasVideoSource && frameTableMatches && audioOptions.showVideoPosition ? presentedFrame.time : null;
   const physicalVideoStart = Math.max(0, t0);
   const physicalVideoEnd = Math.min(duration, t1);
@@ -818,8 +830,7 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
     const moved = new Set(moving.map(marker => marker.eventID + ":" + marker.edge));
     const selection = new Set(selectedEventIDs);
     if (state.activeEventID) selection.add(state.activeEventID);
-    const lineMarkers = aegAudioEventsInRange(document, editingBounds, visibleEventIDs)
-      .filter(event => event.id === state.activeEventID || event.kind === "Dialogue" || selection.has(event.id))
+    const lineMarkers = timingEvents
       .filter(event => mode !== "translate" || !selection.has(event.id))
       .flatMap(event => {
         const draft = event.id === state.activeEventID ? state.draft : state.draftByEventID.get(event.id);
@@ -830,13 +841,13 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
           ...(moved.has(event.id + ":end") ? [] : [end]),
         ];
       });
-    if (!hasVideoSource) return [...keyframes, playhead, ...lineMarkers];
+    if (!hasVideoSource) return [playhead, ...lineMarkers];
     const videoMidpoints = videoFrame ? [videoFrame.startMs / 1000, videoFrame.endMs / 1000]
       // A native first-frame START may precede zero. The gesture clamps the timed result.
       .filter(time => (physicalVideoStart === 0 || time >= physicalVideoStart) && time <= physicalVideoEnd)
       .map(time => ({ time, source: "video" as const })) : [];
     return [
-      ...keyframes.map(time => ({ time, source: "keyframe" as const })),
+      ...(keyframes ?? []).map(time => ({ time, source: "keyframe" as const })),
       ...videoMidpoints,
       ...lineMarkers.map(time => ({ time, source: "subtitle" as const })),
     ];
@@ -1365,6 +1376,7 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
           hitDistance: aegAudioSnapDistanceSeconds(rangeRef.current.duration, rect.width, 8),
           snapEnabled: audioOptions.snapEnabled,
           selectedEventIDs,
+          inactiveEventIDs,
           ctrlKey: event.ctrlKey || event.metaKey,
           altKey: event.altKey,
           shiftKey: event.shiftKey,
@@ -1400,6 +1412,10 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
         const rect = event.currentTarget.getBoundingClientRect();
         const drag = draggingRef.current;
         if (!drag) {
+          if (event.target instanceof Element && event.target.closest(".aeg-audio-ruler, .aeg-audio-scrollbar")) {
+            setPointerHover(null);
+            return;
+          }
           const time = timeAt(event.clientX);
           if (karaokeMode && visibleKaraokeDraft) {
             setPointerHover({ time, boundary: karaokeBoundaryAt(time) !== null });
@@ -1453,7 +1469,7 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
       <canvas ref={canvasRef} />
       {pointerGuideFraction !== null && <i aria-hidden="true" className="aeg-audio-pointer-guide"
         style={{ left: `${pointerGuideFraction * 100}%` }} />}
-      {pointerGuideFraction !== null && pointerHover && <output aria-label="指针时间" className="aeg-audio-pointer-time"
+      {audioOptions.showCursorTime && pointerGuideFraction !== null && pointerHover && <output aria-label="指针时间" className="aeg-audio-pointer-time"
         style={{ left: `clamp(32px, ${pointerGuideFraction * 100}%, calc(100% - 32px))` }}>
         {formatAegAssTime(pointerHover.time)}
       </output>}
@@ -1468,10 +1484,10 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
         return end > start && <i key={frame.kind} aria-hidden="true" className={`aeg-audio-video-frame-range ${frame.kind}`}
           style={{ left: pct(start), width: `${(end - start) / range.duration * 100}%` }} />;
       })}
-      {visibleVideoPosition !== null && <i aria-hidden="true" className="aeg-audio-video-position-marker"
-        style={{ left: pct(visibleVideoPosition) }} />}
       {renderPlan.keyframes.map(time => <i key={`keyframe:${time}`} aria-hidden="true" className="aeg-audio-keyframe"
         style={{ left: pct(time) }} />)}
+      {visibleVideoPosition !== null && <i aria-hidden="true" className="aeg-audio-video-position-marker"
+        style={{ left: pct(visibleVideoPosition) }} />}
       <div className="aeg-audio-ruler" aria-label="音频时间刻度"
         onPointerDown={event => {
           if (event.button !== 0) return;

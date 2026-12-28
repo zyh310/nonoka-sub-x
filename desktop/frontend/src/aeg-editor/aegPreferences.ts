@@ -142,23 +142,23 @@ export function applyAegPreferencesDraft(draft: AegPreferencesDraft): AegPrefere
   const current = readAegPreferences();
   if (JSON.stringify(current.shortcuts) !== JSON.stringify(draft.shortcuts)) replaceAegShortcuts(draft.shortcuts);
   if (current.medusaTimingHotkeys !== draft.medusaTimingHotkeys) setAegMedusaTimingHotkeys(draft.medusaTimingHotkeys);
-  if (current.audioOptions.snapEnabled !== draft.audioOptions.snapEnabled
-    || current.audioOptions.snapDistancePixels !== draft.audioOptions.snapDistancePixels
-    || current.audioOptions.showVideoPosition !== draft.audioOptions.showVideoPosition
-    || current.audioOptions.autoFocus !== draft.audioOptions.autoFocus
-    || current.audioOptions.leadInMs !== draft.audioOptions.leadInMs
-    || current.audioOptions.leadOutMs !== draft.audioOptions.leadOutMs) {
-    // The Audio preferences page edits these fields; toolbar toggles and sliders remain immediate options.
-    setAegAudioOptions({
-      ...current.audioOptions,
-      snapEnabled: draft.audioOptions.snapEnabled,
-      snapDistancePixels: draft.audioOptions.snapDistancePixels,
-      showVideoPosition: draft.audioOptions.showVideoPosition,
-      autoFocus: draft.audioOptions.autoFocus,
-      leadInMs: draft.audioOptions.leadInMs,
-      leadOutMs: draft.audioOptions.leadOutMs,
-    });
-  }
+  // Keep changes made to the immediate toolbar options and sliders while the dialog is open.
+  const audioOptions: AegAudioOptions = {
+    ...current.audioOptions,
+    snapEnabled: draft.audioOptions.snapEnabled,
+    snapDistancePixels: draft.audioOptions.snapDistancePixels,
+    inactiveLineMode: draft.audioOptions.inactiveLineMode,
+    includeInactiveComments: draft.audioOptions.includeInactiveComments,
+    showDialogueKeyframes: draft.audioOptions.showDialogueKeyframes,
+    showKaraokeKeyframes: draft.audioOptions.showKaraokeKeyframes,
+    showCursorTime: draft.audioOptions.showCursorTime,
+    showVideoPosition: draft.audioOptions.showVideoPosition,
+    showSeconds: draft.audioOptions.showSeconds,
+    autoFocus: draft.audioOptions.autoFocus,
+    leadInMs: draft.audioOptions.leadInMs,
+    leadOutMs: draft.audioOptions.leadOutMs,
+  };
+  if (JSON.stringify(current.audioOptions) !== JSON.stringify(audioOptions)) setAegAudioOptions(audioOptions);
   if (JSON.stringify(current.videoOptions) !== JSON.stringify(draft.videoOptions)) setAegVideoOptions(draft.videoOptions);
   if (JSON.stringify(current.characterOptions) !== JSON.stringify(draft.characterOptions)) {
     setAegCharacterOptions(draft.characterOptions);

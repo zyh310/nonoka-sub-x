@@ -2560,7 +2560,14 @@ body.light {
 .professional-editor .aeg-preference-fieldset input[type="checkbox"] { width: auto; flex: none; padding: 0; }
 .professional-editor .modal .aeg-medusa-option input { width: auto; flex: none; padding: 0; }
 .professional-editor .aeg-preference-fieldset small { grid-column: 1 / -1; color: var(--faint); font-size: 10px; }
-.professional-editor .aeg-audio-preference-fieldset small { margin: 0; }
+.professional-editor .aeg-preference-choice { display: grid; grid-template-columns: minmax(0, 1fr) minmax(108px, 30%); align-items: center; gap: 10px; min-height: 33px; color: var(--mut); font-size: 11px; }
+.professional-editor .aeg-preference-choice .custom-select.compact { width: 100%; min-width: 0; }
+.professional-editor .aeg-preference-choice .custom-select.compact .custom-select-trigger { gap: 4px; padding: 0 5px; border-color: var(--line); background: var(--raised); color: var(--text); }
+.professional-editor .aeg-preference-choice .custom-select-value { white-space: normal; overflow: visible; text-overflow: clip; font-size: 11px; line-height: 1.2; }
+.professional-editor .aeg-preference-choice .custom-select-trigger:hover:not(:disabled) { border-color: var(--accent); }
+.professional-editor .aeg-preference-choice .custom-select.compact.open .custom-select-trigger,
+.professional-editor .aeg-preference-choice .custom-select.compact .custom-select-trigger:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
+.professional-editor .aeg-audio-display-preferences { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 12px; }
 .professional-editor .aeg-hotkeys-page { display: flex; flex-direction: column; min-height: 100%; gap: 8px; }
 .professional-editor .aeg-hotkey-toolbar { display: flex; align-items: center; gap: 6px; }
 .professional-editor .aeg-hotkey-toolbar input[type="search"] { flex: 1; min-width: 100px; padding: 6px 8px; }

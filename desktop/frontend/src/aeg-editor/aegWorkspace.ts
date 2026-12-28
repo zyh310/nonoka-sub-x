@@ -111,6 +111,7 @@ export interface AegAudioPointerDownOptions {
   time: number;
   hitDistance: number;
   selectedEventIDs: ReadonlySet<string>;
+  inactiveEventIDs: ReadonlySet<string>;
   ctrlKey?: boolean;
   altKey?: boolean;
   shiftKey?: boolean;
@@ -237,6 +238,7 @@ function aegAudioEventIntersectsRange(event: SharedAssEvent, range: AegAudioRang
   if (!range) return true;
   const start = parseAegAssTime(event.fields.start);
   const end = parseAegAssTime(event.fields.end);
+  if (start === end) return start >= range.start && start < range.end;
   return end > range.start && start < range.end;
 }
 
@@ -853,7 +855,8 @@ export function beginAegAudioPointerGesture(
     if (options.ctrlKey) {
       const coincidentTime = active[edge];
       const selected = new Set(selectedIDs);
-      const eligible = document.events.filter(event => selected.has(event.id) || event.kind === "Dialogue");
+      const eligible = aegAudioEventsInRange(document, workspace.editingRange, workspace.visibleEventIDs)
+        .filter(event => selected.has(event.id) || options.inactiveEventIDs.has(event.id));
       const eventIDs = eligible.map(event => event.id);
       lineMarkers = pointerMarkers(document, workspace, eventIDs, ["start", "end"]);
       let markers = lineMarkers.filter(marker => marker.initial === coincidentTime);

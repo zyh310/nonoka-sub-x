@@ -146,6 +146,42 @@ test("音频选项页使用固定版吸附、悬停聚焦和 Lead 默认值并�
   preferences.resetAegPreferencesDefaults();
 });
 
+test("旧音频配置补固定版显示默认值，单独修改每项都能应用、重读和恢复", () => {
+  const defaults = {
+    inactiveLineMode: "all",
+    includeInactiveComments: false,
+    showDialogueKeyframes: true,
+    showKaraokeKeyframes: true,
+    showCursorTime: true,
+    showSeconds: true,
+  };
+  const changes = {
+    inactiveLineMode: "previous",
+    includeInactiveComments: true,
+    showDialogueKeyframes: false,
+    showKaraokeKeyframes: false,
+    showCursorTime: false,
+    showSeconds: false,
+  };
+  const storageKey = "nonoka-aeg-audio-options-v1";
+  const legacy = aegAudioOptions.parseAegAudioOptions({ showVideoPosition: false, inactiveLineMode: "invalid" });
+  assert.equal(legacy.showVideoPosition, false);
+  for (const [key, value] of Object.entries(defaults)) assert.equal(legacy[key], value, key);
+
+  for (const [key, value] of Object.entries(changes)) {
+    const before = preferences.readAegPreferences();
+    const saved = persisted.get(storageKey);
+    const draft = preferences.cloneAegPreferencesDraft(before);
+    draft.audioOptions[key] = value;
+    assert.equal(preferences.readAegPreferences().audioOptions[key], defaults[key], key);
+    assert.equal(persisted.get(storageKey), saved);
+    preferences.applyAegPreferencesDraft(draft);
+    assert.equal(preferences.readAegPreferences().audioOptions[key], value, key);
+    assert.equal(aegAudioOptions.parseAegAudioOptions(JSON.parse(persisted.get(storageKey)))[key], value, key);
+    assert.equal(preferences.resetAegPreferencesDefaults().audioOptions[key], defaults[key], key);
+  }
+});
+
 test("New/Edit/Delete 与界面、编辑框、字符计数、Medusa 设置都等到 Apply 才持久化", () => {
   const nnkSaveBefore = [...nnkShortcuts.editorShortcutStore.get().profiles.nnk.save];
   nnkShortcuts.setEditorShortcut("nnk", "save", ["Alt+Shift+S"]);

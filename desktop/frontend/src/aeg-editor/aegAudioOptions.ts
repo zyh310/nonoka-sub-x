@@ -11,10 +11,18 @@ export function parseAegAudioLeadMilliseconds(value: unknown): number | undefine
     && milliseconds <= MAX_AEG_AUDIO_LEAD_MS ? milliseconds : undefined;
 }
 
+export type AegInactiveLineMode = "none" | "previous" | "previous-and-next" | "all";
+
 export interface AegAudioOptions {
   snapEnabled: boolean;
   snapDistancePixels: number;
+  inactiveLineMode: AegInactiveLineMode;
+  includeInactiveComments: boolean;
+  showDialogueKeyframes: boolean;
+  showKaraokeKeyframes: boolean;
+  showCursorTime: boolean;
   showVideoPosition: boolean;
+  showSeconds: boolean;
   autoFocus: boolean;
   leadInMs: number;
   leadOutMs: number;
@@ -30,7 +38,13 @@ export interface AegAudioOptions {
 export const DEFAULT_AEG_AUDIO_OPTIONS: AegAudioOptions = {
   snapEnabled: true,
   snapDistancePixels: 8,
+  inactiveLineMode: "all",
+  includeInactiveComments: false,
+  showDialogueKeyframes: true,
+  showKaraokeKeyframes: true,
+  showCursorTime: true,
   showVideoPosition: true,
+  showSeconds: true,
   autoFocus: false,
   leadInMs: DEFAULT_AEG_AUDIO_LEAD_IN_MS,
   leadOutMs: DEFAULT_AEG_AUDIO_LEAD_OUT_MS,
@@ -52,8 +66,21 @@ export function parseAegAudioOptions(value: unknown): AegAudioOptions {
     snapDistancePixels: typeof options.snapDistancePixels === "number"
       && Number.isInteger(options.snapDistancePixels) && options.snapDistancePixels >= 0 && options.snapDistancePixels <= 25
       ? options.snapDistancePixels : DEFAULT_AEG_AUDIO_OPTIONS.snapDistancePixels,
+    inactiveLineMode: options.inactiveLineMode === "none" || options.inactiveLineMode === "previous"
+      || options.inactiveLineMode === "previous-and-next" || options.inactiveLineMode === "all"
+      ? options.inactiveLineMode : DEFAULT_AEG_AUDIO_OPTIONS.inactiveLineMode,
+    includeInactiveComments: typeof options.includeInactiveComments === "boolean"
+      ? options.includeInactiveComments : DEFAULT_AEG_AUDIO_OPTIONS.includeInactiveComments,
+    showDialogueKeyframes: typeof options.showDialogueKeyframes === "boolean"
+      ? options.showDialogueKeyframes : DEFAULT_AEG_AUDIO_OPTIONS.showDialogueKeyframes,
+    showKaraokeKeyframes: typeof options.showKaraokeKeyframes === "boolean"
+      ? options.showKaraokeKeyframes : DEFAULT_AEG_AUDIO_OPTIONS.showKaraokeKeyframes,
+    showCursorTime: typeof options.showCursorTime === "boolean"
+      ? options.showCursorTime : DEFAULT_AEG_AUDIO_OPTIONS.showCursorTime,
     showVideoPosition: typeof options.showVideoPosition === "boolean"
       ? options.showVideoPosition : DEFAULT_AEG_AUDIO_OPTIONS.showVideoPosition,
+    showSeconds: typeof options.showSeconds === "boolean"
+      ? options.showSeconds : DEFAULT_AEG_AUDIO_OPTIONS.showSeconds,
     autoFocus: typeof options.autoFocus === "boolean"
       ? options.autoFocus : DEFAULT_AEG_AUDIO_OPTIONS.autoFocus,
     leadInMs: parseAegAudioLeadMilliseconds(options.leadInMs) ?? DEFAULT_AEG_AUDIO_OPTIONS.leadInMs,
