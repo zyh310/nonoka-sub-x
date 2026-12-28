@@ -1,8 +1,9 @@
 import {
-  insertAssEventClonesAtOrder, removeAssEvents, updateAssEvent,
+  insertAssEventClonesAtOrder, removeAssEvents, setAssEventOrder, updateAssEvent,
   type SharedAssEvent, type SharedSubtitleDocument,
 } from "../subtitles/sharedDocument.ts";
 import { projectAssTextForNnk } from "../subtitles/assTextProjection.ts";
+import { aegKaraokeLineSyllables } from "./aegKaraoke.ts";
 import type { Seg } from "./types.ts";
 import { aegSourceReferenceForSegment, type AegSourceReference } from "./aegSourceReference.ts";
 import { formatAegAssTime, parseAegAssTime } from "./aegWorkspace.ts";
@@ -17,6 +18,9 @@ export type AegLineEditCommandID = Extract<AegCommandID,
   | "edit/line/duplicate"
   | "edit/line/split/before" | "edit/line/split/after"
   | "edit/line/split/preserve" | "edit/line/split/estimate" | "edit/line/split/video"
+  | "edit/line/recombine" | "edit/line/split/by_karaoke"
+  | `grid/sort/${"start" | "end" | "style" | "actor" | "effect" | "layer"}`
+  | `grid/sort/${"start" | "end" | "style" | "actor" | "effect" | "layer"}/selected`
   | "edit/line/join/concatenate" | "edit/line/join/keep_first" | "edit/line/join/as_karaoke"
   | "time/continuous/start" | "time/continuous/end">;
 
@@ -35,6 +39,8 @@ export interface AegLineEditOptions {
 export interface AegLineEditResult {
   changed: boolean;
   changedEventIDs: string[];
+  /** When present, only these changed Events need shared timing synchronization. */
+  timeChangedEventIDs?: string[];
   removedEventIDs: string[];
   insertedEventIDs: string[];
   clonedSegments: Array<{ sourceID: string; cloneID: string }>;
@@ -48,6 +54,9 @@ const commandIDs: readonly AegLineEditCommandID[] = [
   "edit/line/duplicate", "edit/line/split/before", "edit/line/split/after",
   "edit/line/split/preserve", "edit/line/split/estimate", "edit/line/split/video",
   "edit/line/join/concatenate", "edit/line/join/keep_first", "edit/line/join/as_karaoke",
+  "edit/line/recombine", "edit/line/split/by_karaoke",
+  ...(["start", "end", "style", "actor", "effect", "layer"] as const).flatMap(key =>
+    [`grid/sort/${key}`, `grid/sort/${key}/selected`] as const),
   "time/continuous/start", "time/continuous/end",
 ];
 
@@ -175,6 +184,206 @@ function selectedBlocks(events: readonly SharedAssEvent[], selected: ReadonlySet
   }
   if (block.length) blocks.push(block);
   return blocks;
+}
+
+function compareAssStrings(left: string, right: string): number {
+  const a = Array.from(left, character => character.codePointAt(0)!);
+  const b = Array.from(right, character => character.codePointAt(0)!);
+  for (let index = 0; index < Math.min(a.length, b.length); index++)
+    if (a[index] !== b[index]) return a[index] - b[index];
+  return a.length - b.length;
+}
+
+function sortRows(document: SharedSubtitleDocument, state: AegGridState, result: AegLineEditResult,
+  command: AegLineEditCommandID): void {
+  const [, , key, scope] = command.split("/");
+  const events = orderedEvents(document);
+  const blocks = scope === "selected" ? selectedBlocks(events, state.selectedEventIDs) : [events];
+  const order = [...document.eventOrder];
+  const indexes = new Map(order.map((id, index) => [id, index]));
+  const compare = (a: SharedAssEvent, b: SharedAssEvent): number => {
+    if (key === "start" || key === "end") return timeMs(a.fields[key]) - timeMs(b.fields[key]);
+    if (key === "layer") return (Number(a.fields.layer) || 0) - (Number(b.fields.layer) || 0);
+    const field = key === "actor" ? "name" : key;
+    return compareAssStrings(a.fields[field] ?? "", b.fields[field] ?? "");
+  };
+  for (const block of blocks) {
+    if (!block.length) continue;
+    const start = indexes.get(block[0].id)!;
+    const sorted = [...block].sort(compare);
+    for (let offset = 0; offset < sorted.length; offset++) order[start + offset] = sorted[offset].id;
+  }
+  if (order.some((id, index) => id !== document.eventOrder[index])) setAssEventOrder(document, order);
+  result.changed = true;
+}
+
+/** Remove an Event binding while keeping its independently bound counterpart and reference. */
+function detachLineEvent(event: SharedAssEvent, document: SharedSubtitleDocument,
+  arrays: AegLineEditSegmentArrays, result: AegLineEditResult): void {
+  const segment = mappedSegment(event.id, arrays);
+  if (!segment) return;
+  const lang = segmentLangForEvent(segment, event.id);
+  if (!lang) return;
+  if (lang === "ja") setSourceReference(segment, aegSourceReferenceForSegment(segment, document));
+  delete segment.ass_event_ids?.[lang];
+  segment[lang] = "";
+  if (!Object.values(segment.ass_event_ids ?? {}).some(Boolean))
+    invalidateJoinedSegment(segment, arrays, result.removedSegmentIDs);
+}
+
+function trimRecombineText(text: string): string {
+  return text.replace(/^(?:[ \t]|\\[nNh])+/, "").replace(/(?:[ \t]|\\[nNh])+$/, "");
+}
+
+function eventExtradata(text: string): { prefix: string; body: string } {
+  const prefix = /^\{(?:=\d+)+\}/.exec(text)?.[0] ?? "";
+  return { prefix, body: text.slice(prefix.length) };
+}
+
+function recombineRows(document: SharedSubtitleDocument, state: AegGridState,
+  arrays: AegLineEditSegmentArrays, result: AegLineEditResult): void {
+  const selected = orderedEvents(document).filter(event => state.selectedEventIDs.has(event.id))
+    .sort((a, b) => timeMs(a.fields.start) - timeMs(b.fields.start));
+  if (selected.length < 2) return;
+  const removed = new Set<string>();
+  const changed = new Set<string>();
+  const originals = new Map(selected.map(event => {
+    const segment = mappedSegment(event.id, arrays);
+    const lang = segment ? segmentLangForEvent(segment, event.id) : null;
+    return [event.id, { text: event.text, start: event.fields.start, end: event.fields.end,
+      reference: sourceReferenceForEvent(event, segment, document, lang) }] as const;
+  }));
+  const mergedInto = new Map<string, string>();
+  const setText = (event: SharedAssEvent, text: string) => {
+    if (event.text === text) return;
+    updateAssEvent(document, event.id, { text });
+    changed.add(event.id);
+  };
+  const expand = (source: SharedAssEvent, destination: SharedAssEvent) => {
+    const start = Math.min(timeMs(source.fields.start), timeMs(destination.fields.start));
+    const end = Math.max(timeMs(source.fields.end), timeMs(destination.fields.end));
+    if (start !== timeMs(destination.fields.start) || end !== timeMs(destination.fields.end)) {
+      setEventTimes(document, destination, start, end);
+      changed.add(destination.id);
+    }
+  };
+  const strip = (whole: SharedAssEvent, part: SharedAssEvent, side: "start" | "end"): boolean => {
+    const wholeText = eventExtradata(whole.text);
+    const partText = eventExtradata(part.text).body;
+    if (side === "start" ? !wholeText.body.startsWith(partText) : !wholeText.body.endsWith(partText)) return false;
+    setText(whole, wholeText.prefix + trimRecombineText(side === "start"
+      ? wholeText.body.slice(partText.length) : wholeText.body.slice(0, wholeText.body.length - partText.length)));
+    expand(whole, part);
+    return true;
+  };
+  for (const event of selected) {
+    const { prefix, body } = eventExtradata(event.text);
+    setText(event, prefix + trimRecombineText(body));
+  }
+  for (let index = 0; index < selected.length - 1; index++) {
+    const first = selected[index];
+    if (removed.has(first.id)) continue;
+    const next = selected[index + 1];
+    if (eventExtradata(first.text).body === eventExtradata(next.text).body) {
+      expand(first, next);
+      removed.add(first.id);
+      mergedInto.set(first.id, next.id);
+      continue;
+    }
+    if (!eventExtradata(first.text).body) { removed.add(first.id); continue; }
+    if (index + 1 === selected.length - 1 && !eventExtradata(next.text).body) { removed.add(next.id); continue; }
+    let cursor = index + 1;
+    while (cursor < selected.length && strip(selected[cursor], first, "start")) cursor++;
+    while (cursor < selected.length && strip(selected[cursor], first, "end")) cursor++;
+    while (cursor < selected.length && strip(first, selected[cursor], "end")) cursor++;
+    while (cursor < selected.length && strip(first, selected[cursor], "start")) cursor++;
+  }
+  // Both sides of a shared row have one timing range. Combine simultaneous expansions
+  // before the adapter writes either side back to that row.
+  const timingGroups = new Map<Seg, SharedAssEvent[]>();
+  for (const event of selected) {
+    if (removed.has(event.id)) continue;
+    const original = originals.get(event.id)!;
+    if (original.start === event.fields.start && original.end === event.fields.end) continue;
+    const segment = mappedSegment(event.id, arrays);
+    if (segment) timingGroups.set(segment, [...(timingGroups.get(segment) ?? []), event]);
+  }
+  for (const events of timingGroups.values()) {
+    if (events.length < 2) continue;
+    const start = Math.min(...events.map(event => timeMs(event.fields.start)));
+    const end = Math.max(...events.map(event => timeMs(event.fields.end)));
+    for (const event of events) setEventTimes(document, event, start, end);
+  }
+  const referencesBySurvivor = new Map<string, AegSourceReference[]>();
+  for (const event of selected) {
+    let survivor = event.id;
+    while (mergedInto.has(survivor)) survivor = mergedInto.get(survivor)!;
+    if (survivor === event.id && ![...mergedInto.values()].includes(survivor)) continue;
+    const reference = originals.get(event.id)?.reference;
+    if (reference) referencesBySurvivor.set(survivor, [...(referencesBySurvivor.get(survivor) ?? []), reference]);
+  }
+  for (const [id, references] of referencesBySurvivor) {
+    const segment = mappedSegment(id, arrays);
+    if (!segment || segmentLangForEvent(segment, id) !== "zh" || references.length < 2) continue;
+    const unique = references.filter((reference, index) => index === 0 || reference.text !== references[index - 1].text);
+    setSourceReference(segment, { text: unique.map(reference => reference.text).join(" "),
+      lowConfidence: references.some(reference => reference.lowConfidence) });
+  }
+  for (const event of selected) {
+    if (removed.has(event.id) || !changed.has(event.id)) continue;
+    const segment = mappedSegment(event.id, arrays);
+    const original = originals.get(event.id)!;
+    if (segment && (segmentLangForEvent(segment, event.id) === "ja" && original.text !== event.text
+      || original.start !== event.fields.start || original.end !== event.fields.end)) {
+      delete segment.k;
+      delete segment.words;
+    }
+  }
+  for (const event of selected) if (removed.has(event.id)) detachLineEvent(event, document, arrays, result);
+  removeAssEvents(document, removed);
+  state.selectedEventIDs = new Set([...state.selectedEventIDs].filter(id => !removed.has(id)));
+  if (!state.selectedEventIDs.has(state.activeEventID ?? ""))
+    state.activeEventID = selected.find(event => !removed.has(event.id))?.id ?? null;
+  state.selectionAnchorEventID = state.activeEventID;
+  result.changed = true;
+  result.changedEventIDs.push(...[...changed].filter(id => !removed.has(id)));
+  result.timeChangedEventIDs = selected.filter(event => !removed.has(event.id)
+    && (originals.get(event.id)?.start !== event.fields.start || originals.get(event.id)?.end !== event.fields.end))
+    .map(event => event.id);
+  result.removedEventIDs.push(...removed);
+}
+
+function splitRowsByKaraoke(document: SharedSubtitleDocument, state: AegGridState,
+  arrays: AegLineEditSegmentArrays, result: AegLineEditResult): void {
+  const selected = orderedEvents(document).filter(event => state.selectedEventIDs.has(event.id));
+  for (const event of selected) {
+    const { prefix, body } = eventExtradata(event.text);
+    const syllables = aegKaraokeLineSyllables(body, timeMs(event.fields.start) / 1000, timeMs(event.fields.end) / 1000);
+    if (syllables.length < 2) continue;
+    const segment = mappedSegment(event.id, arrays);
+    const lang = segment ? segmentLangForEvent(segment, event.id) : null;
+    const reference = sourceReferenceForEvent(event, segment, document, lang);
+    const clones = insertAssEventClonesAtOrder(document, document.eventOrder.indexOf(event.id), syllables.map(() => event));
+    for (const [index, clone] of clones.entries()) {
+      const syllable = syllables[index];
+      updateAssEvent(document, clone.id, { text: prefix + syllable.rawText, fields: {
+        start: formatAegAssTime(syllable.startTime), end: formatAegAssTime(syllable.endTime),
+      } });
+      attachCloneSegment(segment, clone, lang, reference, arrays, result);
+      const clonedSegment = mappedSegment(clone.id, arrays);
+      if (clonedSegment) { delete clonedSegment.k; delete clonedSegment.words; }
+      result.insertedEventIDs.push(clone.id);
+      result.changedEventIDs.push(clone.id);
+    }
+    detachLineEvent(event, document, arrays, result);
+    removeAssEvents(document, new Set([event.id]));
+    result.removedEventIDs.push(event.id);
+  }
+  if (!result.insertedEventIDs.length) return;
+  state.selectedEventIDs = new Set(result.insertedEventIDs);
+  state.activeEventID = result.insertedEventIDs[0];
+  state.selectionAnchorEventID = state.activeEventID;
+  result.changed = true;
 }
 
 function duplicateRows(
@@ -480,7 +689,7 @@ function continuousTimes(
   result.changedEventIDs.push(...changed);
 }
 
-/** Apply one ticket-37 edit to the live document and the caller-owned NNK metadata arrays. */
+/** Apply one Aeg line edit to the live document and caller-owned NNK metadata arrays. */
 export function applyAegLineEdit(
   commandID: AegLineEditCommandID,
   document: SharedSubtitleDocument,
@@ -489,6 +698,10 @@ export function applyAegLineEdit(
   options: AegLineEditOptions = {},
 ): AegLineEditResult {
   const result = emptyResult();
+  if (commandID.startsWith("grid/sort/")) {
+    sortRows(document, state, result, commandID);
+    return result;
+  }
   switch (commandID) {
     case "edit/line/duplicate": duplicateRows(document, state, arrays, result, "none", options.video); break;
     case "edit/line/split/before": duplicateRows(document, state, arrays, result, "before", options.video); break;
@@ -499,6 +712,8 @@ export function applyAegLineEdit(
     case "edit/line/join/concatenate": joinRows(document, state, arrays, result, "concatenate"); break;
     case "edit/line/join/keep_first": joinRows(document, state, arrays, result, "keep_first"); break;
     case "edit/line/join/as_karaoke": joinRows(document, state, arrays, result, "as_karaoke"); break;
+    case "edit/line/recombine": recombineRows(document, state, arrays, result); break;
+    case "edit/line/split/by_karaoke": splitRowsByKaraoke(document, state, arrays, result); break;
     case "time/continuous/start": continuousTimes(document, state, "start", result); break;
     case "time/continuous/end": continuousTimes(document, state, "end", result); break;
   }
@@ -512,6 +727,9 @@ export function canRunAegLineEdit(
   video?: AegLineEditVideoContext | null,
 ): boolean {
   const selectionCount = [...state.selectedEventIDs].filter(id => document.eventOrder.includes(id)).length;
+  if (commandID.startsWith("grid/sort/")) return !commandID.endsWith("/selected") || selectionCount > 1;
+  if (commandID === "edit/line/recombine") return selectionCount > 1;
+  if (commandID === "edit/line/split/by_karaoke") return selectionCount > 0;
   if (commandID === "edit/line/duplicate") return selectionCount > 0;
   if (commandID === "edit/line/split/before" || commandID === "edit/line/split/after")
     return selectionCount > 0 && !!video?.current;
@@ -538,7 +756,7 @@ export interface AegLineEditCommandHost {
   getCaret(): number | null;
   getVideo(): AegLineEditVideoContext | null;
   prepare(): void;
-  beforeCommit(candidate: SharedSubtitleDocument): boolean;
+  beforeCommit(candidate: SharedSubtitleDocument, commandID: AegLineEditCommandID): boolean;
   afterCommit(result: AegLineEditResult): void;
 }
 
@@ -553,7 +771,7 @@ export function registerAegLineEditCommands(
       host.prepare();
       const video = host.getVideo();
       const options: AegLineEditOptions = {
-        ...(commandID.startsWith("edit/line/split/") && commandID !== "edit/line/split/before"
+        ...(commandID.startsWith("edit/line/split/") && commandID !== "edit/line/split/by_karaoke" && commandID !== "edit/line/split/before"
           && commandID !== "edit/line/split/after" ? { caret: host.getCaret() } : {}),
         video,
       };
@@ -561,7 +779,7 @@ export function registerAegLineEditCommands(
       const candidateState = { ...state, selectedEventIDs: new Set(state.selectedEventIDs) };
       const preview = applyAegLineEdit(commandID, candidate, candidateState,
         cloneSegmentArrays(host.getSegmentArrays()), options);
-      if (!preview.changed || !host.beforeCommit(candidate)) return;
+      if (!preview.changed || !host.beforeCommit(candidate, commandID)) return;
       const result = applyAegLineEdit(commandID, document, state, host.getSegmentArrays(), options);
       if (result.changed) host.afterCommit(result);
     },

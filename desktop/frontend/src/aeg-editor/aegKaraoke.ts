@@ -188,6 +188,21 @@ export function hasExplicitAegKaraokeTags(text: string): boolean {
   return parseExplicitK(text, 0) !== null;
 }
 
+/** Parse the explicit ASS syllables and normalize their times as SetKaraokeLine does. */
+export function aegKaraokeLineSyllables(text: string, start: number, end: number): AegKaraokeSyllable[] {
+  const syllables = parseExplicitK(text, start);
+  if (!syllables) return [{ text: visibleText(text), rawText: text, startTime: start, endTime: end, tagType: "\\k" }];
+  const last = syllables.at(-1)!;
+  if (last.endTime < end) last.endTime = end;
+  else if (last.endTime > end) {
+    for (const syllable of syllables) {
+      if (syllable.startTime > end) syllable.startTime = syllable.endTime = end;
+      else syllable.endTime = Math.min(syllable.endTime, end);
+    }
+  }
+  return syllables;
+}
+
 function readAssGlyphs(rawText: string, preserveWhitespace = false): { glyphs: RawGlyph[]; trailingRaw: string } {
   const glyphs: RawGlyph[] = [];
   let pending = "";

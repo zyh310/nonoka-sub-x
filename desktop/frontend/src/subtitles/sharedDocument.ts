@@ -342,6 +342,24 @@ function renderEvent(event: SharedAssEvent): string {
   return original ? event.originalLine : event.prefix + values.join(",");
 }
 
+function renderEventInSlot(event: SharedAssEvent, format: readonly string[], ending: string): string {
+  const sourceKeys = event.format.map(keyOf);
+  const targetKeys = format.map(keyOf);
+  if (sourceKeys.length === targetKeys.length && sourceKeys.every((key, index) => key === targetKeys[index]))
+    return renderEvent(event) + ending;
+  if (sourceKeys.some(key => !targetKeys.includes(key))) {
+    // A slot with fewer fields cannot represent this Event without losing its source fields.
+    const separator = ending || "\n";
+    return "Format: " + event.format.join(", ") + separator + renderEvent(event) + separator
+      + "Format: " + format.join(", ") + ending;
+  }
+  const rawValues = targetKeys.map(key => {
+    const index = sourceKeys.indexOf(key);
+    return index < 0 ? "" : event.rawValues[index] ?? "";
+  });
+  return renderEvent({ ...event, format: [...format], rawValues, originalLine: "" }) + ending;
+}
+
 function renderStyle(style: SharedAssStyle): string {
   const values = style.format.map((name, index) => {
     const value = styleValue(style, name, index);
@@ -626,9 +644,18 @@ export function removeAssEvents(document: SharedSubtitleDocument, eventIDs: Read
   const removed = document.events.filter(event => eventIDs.has(event.id));
   if (!removed.length) return [];
   const removedIDs = new Set(removed.map(event => event.id));
+  const previousOrder = [...document.eventOrder];
+  const events = new Map(document.events.map(event => [event.id, event]));
+  let slot = 0;
+  document.nodes = document.nodes.filter(node => {
+    if (node.kind !== "event") return true;
+    node.ending ??= events.get(node.eventId)?.ending ?? "";
+    return !removedIDs.has(previousOrder[slot++]);
+  });
   document.events = document.events.filter(event => !removedIDs.has(event.id));
   document.eventOrder = document.eventOrder.filter(eventID => !removedIDs.has(eventID));
-  document.nodes = document.nodes.filter(node => node.kind !== "event" || !removedIDs.has(node.eventId));
+  slot = 0;
+  for (const node of document.nodes) if (node.kind === "event") node.eventId = document.eventOrder[slot++];
   return removed;
 }
 
@@ -1267,8 +1294,18 @@ export function exportAssDocument(
   const eventByID = new Map(document.events.map(event => [event.id, event]));
   const events = orderedEvents(document);
   let eventIndex = 0;
+  let section = "";
+  let eventFormat: string[] | null = null;
   return document.nodes.map(node => {
-    if (node.kind === "raw") return node.text + node.ending;
+    if (node.kind === "raw") {
+      const heading = sectionName(node.text);
+      if (heading !== null) section = heading;
+      if (section === "events") {
+        const format = formatOf(node.text);
+        if (format) eventFormat = format;
+      }
+      return node.text + node.ending;
+    }
     if (node.kind === "style") {
       const style = styles.get(node.styleId);
       return style ? renderStyle(style) + style.ending : "";
@@ -1282,7 +1319,7 @@ export function exportAssDocument(
       const separator = ending || "\n";
       return replacement.join(separator) + ending;
     }
-    return renderEvent(event) + ending;
+    return eventFormat?.length ? renderEventInSlot(event, eventFormat, ending) : renderEvent(event) + ending;
   }).join("");
 }
 

@@ -55,4 +55,5 @@ export interface Snapshot {
   curTrack: number;
   sel: number;
   t: number;
+  aegGridSelection?: { selectedEventIDs: string[]; activeEventID: string | null; anchorEventID: string | null };
 }

@@ -1653,16 +1653,18 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
           previousActiveForGridCommand = grid.activeEventID;
           commitAndFlushText();
         },
-        beforeCommit: () => {
+        beforeCommit: (_candidate, commandID) => {
           const current = docStore.get();
           if (current.assDocument !== document) return false;
-          pushHistory();
+          pushHistory(commandID.startsWith("grid/sort/") || commandID === "edit/line/recombine"
+            || commandID === "edit/line/split/by_karaoke" ? grid : undefined);
           return true;
         },
         afterCommit: (result: AegLineEditResult) => {
           for (const eventID of result.changedEventIDs) {
             const event = document.events.find(candidate => candidate.id === eventID);
-            if (event) syncBoundSegment(event, false, false, true);
+            if (event) syncBoundSegment(event, false, false,
+              !result.timeChangedEventIDs || result.timeChangedEventIDs.includes(eventID));
           }
           if (result.textSelection && grid.activeEventID)
             pendingLineEditTextSelectionRef.current = { eventID: grid.activeEventID, ...result.textSelection };

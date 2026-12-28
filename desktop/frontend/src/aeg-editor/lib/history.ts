@@ -8,6 +8,7 @@ import { syncSubs } from "./subtitles.ts";
 import type { Snapshot, Track } from "../types.ts";
 import type { Seg } from "../types.ts";
 import { aegStyleStorageName, setAegStyleStorageName } from "../../subtitles/aegStyleStorage.ts";
+import { aegGridStateFor, retainAegGridStateForDocument, type AegGridState } from "../aegGrid.ts";
 
 const history: Snapshot[] = [];
 const redoStack: Snapshot[] = [];
@@ -31,7 +32,7 @@ function cloneSegments(segments: Seg[]): Seg[] {
   }));
 }
 
-export function snapshot(): Snapshot {
+export function snapshot(grid?: AegGridState): Snapshot {
   const state = docStore.get();
   const selection = selStore.get();
   return {
@@ -42,6 +43,8 @@ export function snapshot(): Snapshot {
     assDocument: state.assDocument ? structuredClone(state.assDocument) : null,
     legacyOriginalOutputEnabled: state.legacyOriginalOutputEnabled,
     curTrack: selection.curTrack, sel: selection.sel, t: playStore.get().t,
+    ...(grid ? { aegGridSelection: { selectedEventIDs: [...grid.selectedEventIDs],
+      activeEventID: grid.activeEventID, anchorEventID: grid.selectionAnchorEventID } } : {}),
   };
 }
 
@@ -52,12 +55,14 @@ function pushSnapshot(value = snapshot()) {
   revision++;
 }
 
-export const pushHistory = () => pushSnapshot();
+export const pushHistory = (grid?: AegGridState) => pushSnapshot(snapshot(grid));
 export const armPending = () => { pendingSnapshot = snapshot(); };
 export const disarmPending = () => { pendingSnapshot = null; };
 export function commitPending() { if (pendingSnapshot) { pushSnapshot(pendingSnapshot); pendingSnapshot = null; } }
 
 function applySnapshot(value: Snapshot) {
+  const previousDocument = docStore.get().assDocument;
+  const grid = value.aegGridSelection && previousDocument ? aegGridStateFor(previousDocument) : null;
   let assDocument = value.assDocument ? structuredClone(value.assDocument) : null;
   const activeStorageName = aegStyleStorageName(docStore.get().assDocument);
   if (assDocument && activeStorageName && aegStyleStorageName(assDocument) !== activeStorageName)
@@ -72,6 +77,16 @@ function applySnapshot(value: Snapshot) {
   const currentSegments = currentTrack < 0 ? docStore.get().segs : docStore.get().tracks[currentTrack]?.segs ?? [];
   const selectedIndex = Math.min(value.sel, currentSegments.length - 1);
   if (selectedIndex >= 0) setSelectionSegs([currentSegments[selectedIndex]]);
+  if (grid && assDocument && value.aegGridSelection) {
+    const selection = value.aegGridSelection;
+    grid.selectedEventIDs = new Set(selection.selectedEventIDs);
+    grid.activeEventID = selection.activeEventID;
+    grid.selectionAnchorEventID = selection.anchorEventID;
+    retainAegGridStateForDocument(assDocument, grid);
+    const selected = [...value.segs, ...value.tracks.flatMap(track => track.segs)]
+      .filter(segment => Object.values(segment.ass_event_ids ?? {}).some(id => id && grid.selectedEventIDs.has(id)));
+    setSelectionSegs(selected);
+  }
   bumpDoc();
   syncSubs();
   seek(value.t);
@@ -82,7 +97,8 @@ export function undo() {
   const value = history.pop();
   if (!value) { toast("没有可撤销的操作"); return; }
   revision++;
-  redoStack.push(snapshot());
+  redoStack.push(snapshot(value.aegGridSelection && docStore.get().assDocument
+    ? aegGridStateFor(docStore.get().assDocument!) : undefined));
   applySnapshot(value);
   toast("已撤销");
 }
@@ -91,7 +107,8 @@ export function redo() {
   const value = redoStack.pop();
   if (!value) { toast("没有可重做的操作"); return; }
   revision++;
-  history.push(snapshot());
+  history.push(snapshot(value.aegGridSelection && docStore.get().assDocument
+    ? aegGridStateFor(docStore.get().assDocument!) : undefined));
   applySnapshot(value);
   toast("已重做");
 }
