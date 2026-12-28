@@ -324,3 +324,117 @@ test("the actual Aeg command registrations open each dialog and route Find Next"
   dispose.forEach(stop => stop());
   assert.equal(handlers.size, 0);
 });
+
+test("Replace Next reuses contextual captures and selects the next match across rows", () => {
+  const document = documentWithEvents(["left {\\b1}cat right", "left cat right"]);
+  const [first, second] = document.events;
+  const grid = createAegGridState(document);
+  const workflow = createAegFindReplaceWorkflow();
+  const search = options({
+    find: "(?<=left )(c)(at)(?= right)", replace: "$2-$1", useRegex: true, skipTags: true,
+  });
+  const context = { document, grid, textSelection: { start: 0, end: 0 } };
+  const found = workflow.execute("replace", search, context, "find-next");
+  assert.deepEqual(found.textSelection, { eventID: first.id, start: 10, end: 13 });
+  const replaced = workflow.execute("replace", search,
+    { ...context, textSelection: found.textSelection }, "replace-next");
+  assert.equal(first.text, "left {\\b1}at-c right");
+  assert.equal(replaced.count, 1);
+  assert.deepEqual(replaced.textSelection, { eventID: second.id, start: 5, end: 8 });
+});
+
+test("Find Next keeps the Aeg suffix word boundary without treating it as the start of the line", () => {
+  const document = documentWithEvents(["abc"]);
+  const [event] = document.events;
+  const workflow = createAegFindReplaceWorkflow();
+  const context = { document, grid: createAegGridState(document), textSelection: { start: 1, end: 1 } };
+  const found = workflow.execute("find", options({ find: "^b|\\bbc", useRegex: true }), context, "find-next");
+  assert.deepEqual(found.textSelection, { eventID: event.id, start: 1, end: 3 });
+});
+
+test("Replace Next uses the same regex alternative and captures that selected the match", () => {
+  const document = documentWithEvents(["left cat"]);
+  const [event] = document.events;
+  const grid = createAegGridState(document);
+  const workflow = createAegFindReplaceWorkflow();
+  const search = options({ find: "(?:(?<=left )(cat)|cat)", replace: "[$1]", useRegex: true });
+  const context = { document, grid, textSelection: { start: 0, end: 0 } };
+  const found = workflow.execute("replace", search, context, "find-next");
+  workflow.selectResult(context, found);
+  context.textSelection = found.textSelection;
+  workflow.execute("replace", search, context, "replace-next");
+  assert.equal(event.text, "left [cat]");
+});
+
+test("Find Next advances past the last zero-width hit, including across event wrap", () => {
+  const document = documentWithEvents(["ax ax", "ax"]);
+  const [first, second] = document.events;
+  const grid = createAegGridState(document);
+  const workflow = createAegFindReplaceWorkflow();
+  const context = { document, grid, textSelection: { start: 0, end: 0 } };
+  const search = options({ find: "(?=ax)", replace: "-", useRegex: true });
+  const results = [[first.id, 0], [first.id, 3], [second.id, 0], [first.id, 0]];
+  for (const [eventID, position] of results) {
+    const found = workflow.execute("find", search, context, "find-next");
+    assert.deepEqual(found.textSelection, { eventID, start: position, end: position });
+    workflow.selectResult(context, found);
+    context.textSelection = found.textSelection;
+  }
+  const replaced = workflow.execute("replace", search, context, "replace-next");
+  assert.equal(first.text, "-ax ax");
+  assert.deepEqual(replaced.textSelection, { eventID: first.id, start: 4, end: 4 });
+  const all = workflow.execute("replace", search, context, "replace-all");
+  assert.equal(all.count, 3);
+  assert.equal(second.text, "-ax");
+});
+
+test("Replace Next uses the raw span across a skipped block and leaves ignored comments alone", () => {
+  const document = documentWithEvents(["c{\\b1}at right", "cat right"]);
+  const [dialogue, comment] = document.events;
+  comment.kind = "Comment";
+  const grid = createAegGridState(document);
+  const workflow = createAegFindReplaceWorkflow();
+  const search = options({ find: "cat(?= right)", replace: "dog", useRegex: true, skipTags: true, ignoreComments: true });
+  const context = { document, grid, textSelection: { start: 0, end: 8 } };
+  assert.equal(workflow.execute("replace", search, context, "replace-next").changed, false);
+  assert.equal(dialogue.text, "c{\\b1}at right");
+  grid.activeEventID = comment.id;
+  context.textSelection = { start: 0, end: 3 };
+  assert.equal(workflow.execute("replace", search, context, "replace-next").changed, false);
+  assert.equal(comment.text, "cat right");
+  grid.activeEventID = dialogue.id;
+  context.textSelection = { start: 0, end: 8 };
+  assert.equal(workflow.execute("replace", { ...search, find: "c.*at" }, context, "replace-next").changed, true);
+  assert.equal(dialogue.text, "dog right", "the regex that also matches the raw ASS span still replaces it");
+});
+
+test("Replace Next skips the original zero-width location after a final insertion", () => {
+  const document = documentWithEvents(["ax"]);
+  const [event] = document.events;
+  const workflow = createAegFindReplaceWorkflow();
+  const search = options({ find: "(?=ax)", replace: "-", useRegex: true });
+  const context = { document, grid: createAegGridState(document), textSelection: { start: 0, end: 0 } };
+  const replaced = workflow.execute("replace", search, context, "replace-next");
+  assert.equal(replaced.count, 1);
+  assert.equal(event.text, "-ax");
+  context.textSelection = replaced.textSelection;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(workflow.execute("replace", search, context, "replace-next").count, 0);
+    assert.equal(event.text, "-ax");
+  }
+});
+
+test("metadata Replace Next retains the native empty-span behavior for a zero-width lookahead", () => {
+  const document = documentWithEvents(["dialogue"]);
+  const [event] = document.events;
+  event.fields.name = "ax ax";
+  const workflow = createAegFindReplaceWorkflow();
+  const search = options({ field: "actor", find: "(?=ax)", replace: "-", useRegex: true });
+  const context = { document, grid: createAegGridState(document) };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(workflow.execute("replace", search, context, "replace-next").count, 0);
+    assert.equal(event.fields.name, "ax ax");
+  }
+  assert.equal(workflow.execute("replace", search, context, "replace-all").count, 2);
+  assert.equal(event.fields.name, "-ax -ax");
+});

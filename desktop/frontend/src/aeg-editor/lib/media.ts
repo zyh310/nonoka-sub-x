@@ -159,6 +159,7 @@ export function restoreAegVideoTimeAfterMetadata(fallbackTime: number) {
 }
 
 export function disposeAegMedia() {
+  pendingAegVideoRestoreTime = null;
   setVideoEl(null);
   setSubCanvasEl(null);
   clearAegVideoFrameTimes();

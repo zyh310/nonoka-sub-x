@@ -136,7 +136,9 @@ async function mountMediaPreview(mediaID: string, identity: ReturnType<typeof ca
   mountVideo(preview.url, entry?.audioOnly === true);
   if (preview.heavy && !preview.proxy) {
     videoStore.set({ badge: "准备预览代理…" });
-    mediaLibrary.buildProxy(mediaID).catch(error => proxyFailed(errorText(error)));
+    mediaLibrary.buildProxy(mediaID).catch(error => {
+      if (isCurrentEditorSession(identity)) proxyFailed(errorText(error));
+    });
   }
   return true;
 }
@@ -167,13 +169,17 @@ export async function pickVideoFile() {
 export const attachChosen = pickVideoFile;
 
 export async function transcodeToH264() {
+  const identity = captureEditorSession();
+  if (!identity.mediaID || !isCurrentEditorSession(identity)) return;
   videoStore.set({ transcoding: true, transcodePct: "", warn: "", usePath: null, fallbackOpen: true, collapsed: false });
   try {
-    const result = await mediaLibrary.transcodeToH264(getVid());
+    const result = await mediaLibrary.transcodeToH264(identity.mediaID);
+    if (!isCurrentEditorSession(identity)) return;
     videoStore.set({ transcoding: false, transcodePct: "", canTranscode: false, badge: null });
     mountVideo(result.url);
     toast("转码完成，已存入缓存目录");
   } catch (error) {
+    if (!isCurrentEditorSession(identity)) return;
     const message = errorText(error);
     videoStore.set({ transcoding: false, transcodePct: "", badge: null });
     if (!message.includes("已取消")) toast("转码失败：" + message, true);

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject, TextareaHTMLAttributes } from "react";
 import { getAegAssCallTip, highlightAegAssText, type AegAssStyleRange } from "../lib/aegAssSyntax.ts";
 import { getTextareaCaretPosition } from "../lib/aegTextSelection.ts";
@@ -9,6 +9,7 @@ interface AegAssTextInputProps extends Omit<TextareaHTMLAttributes<HTMLTextAreaE
   templateLine: boolean;
   syntaxEnabled: boolean;
   callTipsEnabled: boolean;
+  onNativeBeforeInput(event: InputEvent, input: HTMLTextAreaElement): void;
 }
 
 function renderSyntax(value: string, ranges: readonly AegAssStyleRange[], anchor: number | null) {
@@ -26,7 +27,7 @@ function renderSyntax(value: string, ranges: readonly AegAssStyleRange[], anchor
 }
 
 export function AegAssTextInput({
-  textareaRef, value, templateLine, syntaxEnabled, callTipsEnabled, ...textareaProps
+  textareaRef, value, templateLine, syntaxEnabled, callTipsEnabled, onNativeBeforeInput, ...textareaProps
 }: AegAssTextInputProps) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const layerRef = useRef<HTMLPreElement>(null);
@@ -37,6 +38,14 @@ export function AegAssTextInput({
   const [focused, setFocused] = useState(false);
   const [isComposing, setIsComposing] = useState(false);
   const [callTipPosition, setCallTipPosition] = useState<{ left: number; top: number } | null>(null);
+  const captureBeforeInput = useEffectEvent(onNativeBeforeInput);
+  useLayoutEffect(() => {
+    const input = textareaRef.current;
+    if (!input) return;
+    const listener = (event: InputEvent) => captureBeforeInput(event, input);
+    input.addEventListener("beforeinput", listener);
+    return () => input.removeEventListener("beforeinput", listener);
+  }, [textareaRef]);
   const syntax = useMemo(() => highlightAegAssText(value, templateLine), [value, templateLine]);
   const displayRanges = syntaxEnabled || value.length === 0
     ? syntax.ranges

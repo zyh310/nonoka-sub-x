@@ -722,7 +722,7 @@ export function cycleAegGridTagDisplayMode(state: AegGridState): AegGridTagDispl
   return next;
 }
 
-function aegTimeMilliseconds(value: string | undefined): number | null {
+export function aegTimeMilliseconds(value: string | undefined): number | null {
   const match = /^(\d+):(\d{2}):(\d{2})\.(\d{2})$/.exec(value?.trim() ?? "");
   if (!match) return null;
   return ((Number(match[1]) * 60 + Number(match[2])) * 60 + Number(match[3])) * 1000 + Number(match[4]) * 10;

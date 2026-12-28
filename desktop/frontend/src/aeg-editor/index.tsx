@@ -14,7 +14,7 @@ import { AegPreferencesModal } from "./components/modals/AegPreferencesModal.tsx
 import { AegStyleManagerModal } from "./components/modals/AegStyleManagerModal.tsx";
 import { configureAegSession, getDocumentID, getVid } from "./session.ts";
 import { requestAegClose } from "./lib/closeFlow.ts";
-import { destroySubtitles } from "./lib/subtitles.ts";
+import { resetAegSubtitlePreviewStartup } from "./lib/subtitlePreviewStartup.ts";
 import { runAegBootSequence } from "./lib/boot.ts";
 import { cancelAegProxySwitch, handleAegProxyProgress, handleAegProxyResult } from "./lib/videoSource.ts";
 import { useAegShortcuts } from "./hooks/useAegShortcuts.ts";
@@ -61,10 +61,10 @@ export function AegEditorWindow(props: AegEditorWindowProps) {
     setBootError("");
     void runAegBootSequence(error => setBootError(error instanceof Error ? error.message : String(error)), controller.signal);
     return () => controller.abort();
-  }, [documentID]);
+  }, [documentID, props.media.id]);
 
   useEffect(() => () => {
-    destroySubtitles();
+    resetAegSubtitlePreviewStartup();
     document.body.classList.remove("ctx-open");
   }, []);
 

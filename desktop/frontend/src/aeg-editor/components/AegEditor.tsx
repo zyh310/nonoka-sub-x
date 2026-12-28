@@ -7,7 +7,7 @@ import {
 } from "../../subtitles/sharedDocument.ts";
 import {
   AEG_GRID_COLUMNS, AEG_GRID_ROW_HEIGHT, aegGridActiveScrollTop, aegGridColumnWidths, aegGridRowState,
-  aegGridRowValues, aegGridStateFor, aegGridViewportWindow, cycleAegGridTagDisplayMode,
+  aegGridRowValues, aegGridStateFor, aegGridViewportWindow, aegTimeMilliseconds, cycleAegGridTagDisplayMode,
   AEG_GRID_CLIPBOARD_MIME, cachedAegGridClipboardRichText, hasAegGridClipboardText,
   captureAegGridClipboard, loadAegPasteOverOptions, pasteAegGridRows,
   rememberAegGridClipboard, restoreAegGridSelection, retainAegGridStateForDocument, runAegGridCut,
@@ -16,7 +16,7 @@ import {
   saveAegPasteOverOptions, setAegGridColumnVisible, setAegGridTagDisplayMode, syncAegGridOriginalVisibility,
   toggleAegGridComments, visibleAegGridColumns,
   visibleAegGridRows, registerAegGridDocumentCommands, type AegGridPointerModifiers, type AegGridState,
-  applyAegGridPasteOver,
+  applyAegGridPasteOver, type AegGridColumn,
 } from "../aegGrid.ts";
 import {
   AEG_GRID_DRAG_AUTO_SCROLL_INTERVAL_MS, aegGridDragAutoScrollDelta, aegGridDragRowIndex,
@@ -40,7 +40,7 @@ import { markDirty } from "../store/saveStore.ts";
 import { setActiveTrack, setSelectionSegs, selStore } from "../store/selectionStore.ts";
 import { videoStore } from "../store/videoStore.ts";
 import { modalStore, showCtx, toast } from "../store/uiStore.ts";
-import { editorSession } from "../session.ts";
+import { captureEditorSession, editorSession, isCurrentEditorSession } from "../session.ts";
 import { Transport } from "./Transport.tsx";
 import { AegAudioWorkspace } from "./AegAudioWorkspace.tsx";
 import { AegCommandToolbars } from "./AegCommandToolbars.tsx";
@@ -315,11 +315,33 @@ export function AegEditor() {
   restoreAegGridSelectionFromSession(document, grid.current);
   retainAegGridStateForDocument(document, grid.current);
   return <>
-    <AegEditorContents document={document} documentVersion={documentVersion} grid={grid.current} redraw={() => redraw(value => value + 1)} />
+    <AegEditorContents key={documentLoadGeneration} document={document} documentVersion={documentVersion}
+      grid={grid.current} redraw={() => redraw(value => value + 1)} />
     <AegAutomationManagerModal />
     <AegAutomationDialog />
     <AegAutomationRunStatus />
   </>;
+}
+
+function AegPlaybackGridRow({ event, index, columns, values, state }: {
+  event: SharedAssEvent;
+  index: number;
+  columns: readonly AegGridColumn[];
+  values: ReturnType<typeof aegGridRowValues>;
+  state: ReturnType<typeof aegGridRowState>;
+}) {
+  const start = aegTimeMilliseconds(event.fields.start);
+  const end = aegTimeMilliseconds(event.fields.end);
+  const inFrame = playStore.use(({ t }) => state.background === "default"
+    && start !== null && end !== null && start <= t * 1000 && t * 1000 <= end);
+  return <tr data-event-id={event.id} aria-rowindex={index + 2} aria-selected={state.selected}
+    className={`row-background-${inFrame ? "in-frame" : state.background} row-foreground-${state.foreground}${state.active ? " active" : ""}${state.comment ? " comment" : ""}`}>
+    {columns.map(column => <td key={column.key} data-column={column.key}
+      title={column.key === "number" && state.comment ? "注释" : undefined}
+      className={(column.key === "text" ? "aeg-grid-text " : "") + (column.key === "cps" ? `cps-${state.cpsTone}` : "")}>
+      {values[column.key]}
+    </td>)}
+  </tr>;
 }
 
 function AegEditorContents({ document, documentVersion, grid, redraw }: {
@@ -328,6 +350,8 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
   grid: AegGridState;
   redraw(): void;
 }) {
+  const identity = captureEditorSession();
+  const isActiveDocument = () => isCurrentEditorSession(identity) && docStore.get().assDocument === document;
   const templaterState = useMemo(() => karaokeTemplaterResultState(document, videoSize()), [document, documentVersion]);
   const view = viewStore.use(state => ({
     duration: state.duration, t0: state.t0, t1: state.t1,
@@ -464,10 +488,12 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     };
     return aegGridColumnWidths(rows, columns, measureText);
   }, [rows, columns, gridViewport.width]);
-  const gridColumns = columns.filter(column => columnWidths[column.key] > 0);
+  const gridColumns = useMemo(() => columns.filter(column => columnWidths[column.key] > 0), [columns, columnWidths]);
   const tableWidth = gridColumns.reduce((width, column) => width + columnWidths[column.key], 0);
-  const viewportRows = aegGridViewportWindow(rows, gridViewport.scrollTop, gridViewport.height, AEG_GRID_ROW_HEIGHT, 8);
-  const playhead = playStore.use(state => state.t);
+  const viewportRows = useMemo(
+    () => aegGridViewportWindow(rows, gridViewport.scrollTop, gridViewport.height, AEG_GRID_ROW_HEIGHT, 8),
+    [rows, gridViewport.scrollTop, gridViewport.height],
+  );
   const active = useMemo(() => rows.find(event => event.id === grid.activeEventID) ?? rows[0] ?? null,
     [grid.activeEventID, rows]);
   const aegEventStartFrame = (event: SharedAssEvent, sourceDocument: SharedSubtitleDocument = document) => {
@@ -520,13 +546,16 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
   }, [active?.id, active?.fields.style, grid.activeEventID]);
   const activeForVideoJump = active && active.id === grid.activeEventID ? active : null;
   const activeRowIndex = useMemo(() => active ? rows.findIndex(event => event.id === active.id) : -1, [rows, active?.id]);
-  const bilingualSegments = allSegments();
-  const linkedSegment = aegBilingualSegmentForEvent(bilingualSegments, active?.id ?? null, document);
-  const source = aegSourceReferenceForEvent(bilingualSegments, active?.id ?? null, document);
-  const originalEvent = linkedSegment?.ass_event_ids?.ja
-    ? findUniqueAssEvent(document, linkedSegment.ass_event_ids.ja) : null;
-  const translationEvent = linkedSegment?.ass_event_ids?.zh
-    ? findUniqueAssEvent(document, linkedSegment.ass_event_ids.zh) : null;
+  const bilingualSegments = useMemo(() => allSegments(), [document, documentVersion]);
+  const { linkedSegment, source, originalEvent, translationEvent } = useMemo(() => {
+    const linked = aegBilingualSegmentForEvent(bilingualSegments, active?.id ?? null, document);
+    return {
+      linkedSegment: linked,
+      source: aegSourceReferenceForEvent(bilingualSegments, active?.id ?? null, document),
+      originalEvent: linked?.ass_event_ids?.ja ? findUniqueAssEvent(document, linked.ass_event_ids.ja) : null,
+      translationEvent: linked?.ass_event_ids?.zh ? findUniqueAssEvent(document, linked.ass_event_ids.zh) : null,
+    };
+  }, [bilingualSegments, document, active?.id]);
   const activeIsOriginal = !!active && active.id === originalEvent?.id;
   const activeIsTranslation = !!active && active.id === translationEvent?.id;
   const sourceDisplay = activeIsOriginal && active ? { text: active.text, lowConfidence: source?.lowConfidence ?? false } : source;
@@ -541,7 +570,10 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     ? [...(grid.selectedEventIDs.has(active.id) ? grid.selectedEventIDs : [active.id])].sort()
     : [];
   const timeSelectionKey = timeSelection.join("\u0000");
-  const timeSelectionTargets = aegEventTimeFieldTargets(document, bilingualSegments, timeSelection);
+  const timeSelectionTargets = useMemo(
+    () => aegEventTimeFieldTargets(document, bilingualSegments, timeSelection),
+    [document, bilingualSegments, timeSelectionKey],
+  );
   const timeSelectionTargetsKey = timeSelectionTargets.join("\u0000");
   const [translationInsertionEventID, setTranslationInsertionEventID] = useState<string | null>(null);
   const translationInsertionActive = !!activeIsOriginal && !translationEvent
@@ -582,17 +614,6 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     textHistory.current.reset();
   };
   useEffect(() => {
-    const input = textRef.current;
-    if (!input) return;
-    const captureBeforeInput = (event: InputEvent) => {
-      if (composingText.current || event.isComposing) return;
-      pendingTextInput.current = event.inputType;
-      textHistory.current.beforeInput(event.inputType, input.selectionStart, input.selectionEnd, Date.now(), historyRevision());
-    };
-    input.addEventListener("beforeinput", captureBeforeInput);
-    return () => input.removeEventListener("beforeinput", captureBeforeInput);
-  }, []);
-  useEffect(() => {
     observeAegTimeSelection(document, timeSelection, active?.id ?? "", documentVersion, timeSelectionTargets);
   }, [document, documentVersion, timeSelectionKey, timeSelectionTargetsKey, active?.id]);
   useLayoutEffect(() => {
@@ -627,6 +648,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     if (textUiSyncTimer.current === null) return;
     clearTimeout(textUiSyncTimer.current);
     textUiSyncTimer.current = null;
+    if (!isActiveDocument()) return;
     bumpDoc();
     repaint();
   };
@@ -775,22 +797,22 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
 
   useLayoutEffect(() => {
     const pending = pendingFindReplaceSelectionRef.current;
-    if (!pending || pending.eventID !== active?.id || editingLinkedTranslation || active.text !== draft) return;
+    if (!pending || pending.eventID !== active?.id || usingLinkedTranslationTransaction || activeEditText !== draft) return;
     const textarea = textRef.current;
     if (!textarea) return;
     pendingFindReplaceSelectionRef.current = null;
     textarea.setSelectionRange(pending.start, pending.end);
-  }, [active?.id, active?.text, draft, editingLinkedTranslation, gridRevision]);
+  }, [active?.id, activeEditText, draft, usingLinkedTranslationTransaction, gridRevision]);
 
   useLayoutEffect(() => {
     const pending = pendingLineEditTextSelectionRef.current;
-    if (!pending || pending.eventID !== active?.id || editingLinkedTranslation || active.text !== draft) return;
+    if (!pending || pending.eventID !== active?.id || usingLinkedTranslationTransaction || activeEditText !== draft) return;
     const textarea = textRef.current;
     if (!textarea) return;
     pendingLineEditTextSelectionRef.current = null;
     textarea.focus();
     textarea.setSelectionRange(pending.start, pending.end);
-  }, [active?.id, active?.text, draft, editingLinkedTranslation, gridRevision]);
+  }, [active?.id, activeEditText, draft, usingLinkedTranslationTransaction, gridRevision]);
 
   const updateGridPointerDrag = (clientY: number, modifiers: AegGridPointerModifiers) => {
     const drag = gridPointerDragRef.current;
@@ -869,7 +891,6 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     if (textUiSyncTimer.current === null) return;
     clearTimeout(textUiSyncTimer.current);
     textUiSyncTimer.current = null;
-    bumpDoc();
   }, []);
 
   // 撤销/重做会替换权威文档；即使活动行 ID 不变，也要开启下一笔文字历史。
@@ -1052,12 +1073,9 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
       return;
     }
     const ids = grid.selectedEventIDs.has(active.id) ? [...grid.selectedEventIDs] : [active.id];
-    if (!document.events.some(event => ids.includes(event.id) && event.text !== next)) return;
-    const candidateDocument = structuredClone(document);
-    applyAegEventTextEdit(candidateDocument, ids, next);
+    const changed = applyAegEventTextEdit(document, ids, next, () => textHistory.current.recordEdit(pushHistory));
+    if (!changed.length) return;
     setDraft(next);
-    textHistory.current.recordEdit(pushHistory);
-    const changed = applyAegEventTextEdit(document, ids, next);
     syncAegTextChangesToSharedRows(changed);
     syncSubsSoon();
     markDirty();
@@ -1067,9 +1085,11 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
   const showTextContext = (event: React.MouseEvent<HTMLTextAreaElement>) => {
     event.preventDefault();
     const input = event.currentTarget;
+    const isActiveInput = () => isActiveDocument() && textRef.current === input;
     const range = { start: input.selectionStart, end: input.selectionEnd, text: input.value };
     const point = { clientX: event.clientX, clientY: event.clientY };
     void refreshSystemClipboardTextAvailability().then(() => {
+      if (!isActiveInput()) return;
       const focusReturnTarget = input;
       const item = (label: string, onClick: () => void,
         options: { disabled?: boolean; focusOnOpen?: boolean } = {}): CtxItem => ({
@@ -1089,6 +1109,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
           const selected = range.text.slice(range.start, range.end);
           if (!selected || !navigator.clipboard?.writeText) return;
           void navigator.clipboard.writeText(selected).then(() => {
+            if (!isActiveInput()) return;
             setSystemClipboardTextAvailable(true);
             const latest = textRef.current?.value ?? range.text;
             writeText(latest.slice(0, range.start) + latest.slice(range.end));
@@ -1105,6 +1126,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
           const clipboard = navigator.clipboard;
           if (!clipboard?.readText) return;
           void clipboard.readText().then(value => {
+            if (!isActiveInput()) return;
             const latest = textRef.current?.value ?? range.text;
             const pasted = normalizeAegTextPaste(value);
             const next = latest.slice(0, range.start) + pasted + latest.slice(range.end);
@@ -1325,7 +1347,8 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
   const cut = async () => {
     const clipboard = captureAegGridClipboard(document, grid);
     if (!clipboard.events.length) return;
-    await runAegGridCut(clipboard, value => writeAegGridClipboard(value, true), deleteSelectedRows);
+    await runAegGridCut(clipboard, value => writeAegGridClipboard(value, true),
+      () => isActiveDocument() && deleteSelectedRows());
   };
   const toggleComments = () => {
     if (!grid.selectedEventIDs.size) return;
@@ -1340,6 +1363,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
   const paste = async () => {
     try {
       const clipboard = await readAegGridClipboard();
+      if (!isActiveDocument()) return;
       if (!grid.activeEventID || !document.eventOrder.includes(grid.activeEventID))
         throw new Error("没有活动字幕行，无法粘贴字幕行");
       const previousActiveID = grid.activeEventID;
@@ -1366,7 +1390,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
       repaint(true);
       gridScrollRef.current?.focus();
     } catch (error) {
-      toast(error instanceof Error ? error.message : "无法读取系统剪贴板");
+      if (isActiveDocument()) toast(error instanceof Error ? error.message : "无法读取系统剪贴板");
     }
   };
   const beginPasteOver = () => {
@@ -1376,6 +1400,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     saveAegPasteOverOptions(options);
     try {
       const clipboard = await readAegGridClipboard();
+      if (!isActiveDocument()) return;
       const planPasteOver = () => {
         const candidateDocument = structuredClone(document);
         const candidateGrid = structuredClone(grid);
@@ -1401,6 +1426,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
       repaint(true);
       gridScrollRef.current?.focus();
     } catch (error) {
+      if (!isActiveDocument()) return;
       setPasteOverDialogOpen(false);
       toast(error instanceof Error ? error.message : "选择性粘贴失败");
     }
@@ -1459,6 +1485,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     const returnTarget = focusReturnTarget ?? (gridDocument.activeElement instanceof HTMLElement
       && gridDocument.activeElement !== gridDocument.body ? gridDocument.activeElement : viewport ?? undefined);
     void refreshSystemClipboardTextAvailability().then(() => {
+      if (!isActiveDocument()) return;
       const items = aegGridContextMenuItems(aegShortcutStore.get().shortcuts);
       const menuItems = returnTarget ? focusAegGridContextMenuItems(items, returnTarget) : items;
       showCtx({ ...point, preventDefault() {} }, menuItems, anchor, focusReturnTarget ? "start" : "end");
@@ -1474,6 +1501,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     const macroInput = automationInput(sourceDocument, grid);
     try {
       const result = await automationAPI.runMacro(script, macro.name, macroInput);
+      if (!isCurrentEditorSession(identity)) return;
       if (result.scriptId !== script.id) throw new Error("自动化脚本已重新加载，请重新选择宏");
       const latest = docStore.get();
       if (latest.version !== sourceVersion || latest.assDocument !== sourceDocument) {
@@ -1500,6 +1528,7 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
       syncSessionSelection(grid);
       repaint(true);
     } catch (error) {
+      if (!isCurrentEditorSession(identity)) return;
       const notice = automationMacroFailureNotice(error);
       if (notice.kind === "failure") toast(notice.message, notice.sticky, undefined, notice.durationMs);
     }
@@ -1673,20 +1702,13 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
       {viewportRows.rows.map((event, offset) => {
         const index = viewportRows.start + offset;
         const values = aegGridRowValues(event, index + 1, grid, characterOptions);
-        const rowState = aegGridRowState(document, grid, event, playhead, active, characterOptions);
-        return <tr key={event.id} data-event-id={event.id} aria-rowindex={index + 2} aria-selected={rowState.selected}
-          className={`row-background-${rowState.background} row-foreground-${rowState.foreground}${rowState.active ? " active" : ""}${rowState.comment ? " comment" : ""}`}>
-          {gridColumns.map(column => <td key={column.key} data-column={column.key}
-            title={column.key === "number" && rowState.comment ? "注释" : undefined}
-            className={(column.key === "text" ? "aeg-grid-text " : "") + (column.key === "cps" ? `cps-${rowState.cpsTone}` : "")}>
-            {values[column.key]}
-          </td>)}
-        </tr>;
+        const rowState = aegGridRowState(document, grid, event, Number.NaN, active, characterOptions);
+        return <AegPlaybackGridRow key={event.id} event={event} index={index} columns={gridColumns} values={values} state={rowState} />;
       })}
       {spacer("bottom-spacer", viewportRows.bottomSpacerHeight)}
       {spacer("scroll-end-padding", viewportRows.scrollEndPaddingHeight)}
     </>;
-  }, [document, grid, gridColumns, gridRevision, playhead, viewportRows, active]);
+  }, [document, documentVersion, grid, gridColumns, gridRevision, viewportRows, active, characterOptions, grid.tagDisplayMode]);
 
   const textInput = <AegAssTextInput id="aeg-output" textareaRef={textRef} value={draft} disabled={!active}
     placeholder={translationInsertionActive ? "留空按 Enter 创建空译文，Esc 取消" : undefined}
@@ -1696,6 +1718,11 @@ function AegEditorContents({ document, documentVersion, grid, redraw }: {
     callTipsEnabled={usingLinkedTranslationTransaction ? false : callTipsEnabled}
     spellCheck={false}
     onContextMenu={showTextContext}
+    onNativeBeforeInput={(event, input) => {
+      if (composingText.current || event.isComposing) return;
+      pendingTextInput.current = event.inputType;
+      textHistory.current.beforeInput(event.inputType, input.selectionStart, input.selectionEnd, Date.now(), historyRevision());
+    }}
     onChange={event => {
       const next = normalizeAegTextPaste(event.target.value);
       if (composingText.current) { setDraft(next); return; }

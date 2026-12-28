@@ -178,10 +178,12 @@ export async function initSubtitles(setBusy: (text: string | null) => void) {
 
 export function syncSubs() {
   if (fixedRenderer) {
+    const current = fixedRenderer;
     const ass = buildRenderAss();
-    const update = fixedRenderer.setTrack(ass);
-    void update.then(() => drawFixedSubs(), error => {
-      toast("固定 VSFilterMod 字幕预览更新失败：" + (error instanceof Error ? error.message : String(error)), true);
+    const update = current.setTrack(ass);
+    void update.then(() => fixedRenderer === current ? drawFixedSubs() : undefined, error => {
+      if (fixedRenderer === current)
+        toast("固定 VSFilterMod 字幕预览更新失败：" + (error instanceof Error ? error.message : String(error)), true);
     }).catch(() => {});
     return;
   }
@@ -191,10 +193,11 @@ let syncTimer: ReturnType<typeof setTimeout> | undefined;
 export function syncSubsSoon() { clearTimeout(syncTimer); syncTimer = setTimeout(syncSubs, 80); }
 
 export async function refreshFontMetrics() {
+  const generation = previewGeneration;
   const state = docStore.get();
   const sheet = composeSheet(state.assDocument ? sharedAssStylesText(state.assDocument) : state.styles);
   const fonts = new Set(outputLines().flatMap(line => sheet.styleMap[line.style]?.font ? [sheet.styleMap[line.style].font] : []));
-  if (await loadFontMetrics(fonts, bundledFontUrl).catch(() => false)) syncSubs();
+  if (await loadFontMetrics(fonts, bundledFontUrl).catch(() => false) && generation === previewGeneration) syncSubs();
 }
 
 export async function registerSubtitleSystemFont(fontName: string, bytes: Uint8Array[], faces: readonly AegLocalFontFace[] = []) {

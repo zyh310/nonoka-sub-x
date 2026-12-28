@@ -11,13 +11,15 @@ import { beginDocumentLoad, isCurrentEditorSession, setLoadedDocument } from "..
 import { bumpDoc, docStore } from "../store/docStore.ts";
 import { markBackupDraft, resetSaveSession, setLoadedState } from "../store/saveStore.ts";
 import { selStore } from "../store/selectionStore.ts";
-import { modalStore, toast } from "../store/uiStore.ts";
+import { cancelAegTransientState, modalStore, toast, toastStore } from "../store/uiStore.ts";
 import { playStore } from "../store/playStore.ts";
 import { setDuration, viewStore } from "../store/viewStore.ts";
 import { videoStore } from "../store/videoStore.ts";
 import { resetHistory } from "./history.ts";
-import { setupVideo, showVideoFallback } from "./videoSource.ts";
-import { markSubtitlePreviewBootReady } from "./subtitlePreviewStartup.ts";
+import { cancelAegProxySwitch, setupVideo, showVideoFallback } from "./videoSource.ts";
+import { markSubtitlePreviewBootReady, resetAegSubtitlePreviewStartup } from "./subtitlePreviewStartup.ts";
+import { disposeAegMedia } from "./media.ts";
+import { disposeAegPlayback } from "./playback.ts";
 import { refreshFontMetrics, syncSubs } from "./subtitles.ts";
 
 function mapSegment(value: Seg): Seg {
@@ -82,12 +84,19 @@ export function documentState(data: EditDocument, mediaID: string, sourceAss?: s
 
 export async function runAegBootSequence(onError: (error: unknown) => void, signal?: AbortSignal) {
   const identity = beginDocumentLoad();
+  cancelAegProxySwitch();
+  resetAegSubtitlePreviewStartup();
+  disposeAegPlayback();
+  disposeAegMedia();
+  cancelAegTransientState();
+  toastStore.set({ show: false, onClick: null });
+  docStore.set({ assDocument: null, peaks: null });
   resetHistory();
   resetSaveSession();
   selStore.set({ curTrack: -1, sel: -1, selSet: new Set(), preview: null });
   playStore.set({ t: 0, playing: false, rate: 1, source: "media" });
   viewStore.set({ duration: 60, t0: 0, t1: 60, pps: 46, blkWin: null });
-  modalStore.set({ bootDone: false, closeOpen: false, styleManagerOpen: false, aegShortcutOpen: false });
+  modalStore.set({ bootDone: false });
   videoStore.set({ src: "", audioOnly: false, fallbackOpen: false, collapsed: false, retrieving: false, retrievePct: "",
     transcoding: false, transcodePct: "", canTranscode: false, fbMsg: "", warn: "", usePath: null, badge: null, subBusy: null });
   void setupVideo();
@@ -129,7 +138,7 @@ export async function runAegBootSequence(onError: (error: unknown) => void, sign
     syncSubs();
     void refreshFontMetrics();
   } catch (error) {
-    if (!isCurrentEditorSession(identity)) return;
+    if (!isCurrentEditorSession(identity) || signal?.aborted) return;
     toast("打开字幕失败：" + (error instanceof Error ? error.message : String(error)), true);
     showVideoFallback(false);
     onError(error);

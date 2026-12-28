@@ -16,7 +16,7 @@ import { disposeAegAudioOutput } from '../lib/aegAudioOutput.ts';
 import {
   attachChosen, cancelTranscode, pickVideoFile, showPlaybackError, showVideoFallback, transcodeToH264,
 } from '../lib/videoSource.ts';
-import { getVid } from '../session.ts';
+import { captureEditorSession, getVid, isCurrentEditorSession } from '../session.ts';
 import { bumpDoc, docStore } from '../store/docStore.ts';
 import { markDirty } from '../store/saveStore.ts';
 import { playStore } from '../store/playStore.ts';
@@ -348,7 +348,8 @@ export function AegVideoStage({ onPositionDoubleClick, aegPlayRes, aegPlaybackRa
       setAegFrameData({ status: 'idle', frameTimes: [], keyframeTimes: [] });
       return;
     }
-    const mediaID = getVid();
+    const identity = captureEditorSession();
+    const mediaID = identity.mediaID;
     if (!mediaID) {
       setAegFrameData({ status: 'error', frameTimes: [], keyframeTimes: [] });
       return;
@@ -359,7 +360,7 @@ export function AegVideoStage({ onPositionDoubleClick, aegPlayRes, aegPlaybackRa
     let frameIndexPending = true;
     const stopProgress = Events.On('media:progress', event => {
       const progress = event.data as { id?: string; stage?: string; phase?: string; done?: number };
-      if (cancelled || progress.id !== mediaID || progress.stage !== 'frame-index') return;
+      if (cancelled || !isCurrentEditorSession(identity) || progress.id !== mediaID || progress.stage !== 'frame-index') return;
       setAegFrameData(current => current.status === 'loading'
         ? { ...current, progress: { phase: progress.phase || 'frames', done: Math.max(0, progress.done || 0) } }
         : current);
@@ -377,7 +378,7 @@ export function AegVideoStage({ onPositionDoubleClick, aegPlayRes, aegPlaybackRa
             || (index > 0 && time < keyframeTimes[index - 1]))
           || !Array.isArray(audioKeyframeMarkers) || audioKeyframeMarkers.some((time, index) => !Number.isFinite(time)
             || (index > 0 && time < audioKeyframeMarkers[index - 1]))) throw new Error('视频帧索引无效');
-        if (cancelled) return;
+        if (cancelled || !isCurrentEditorSession(identity)) return;
         if (frameIndexCancelRequestedRef.current) {
           clearAegVideoFrameTimes();
           setAegFrameData({ status: 'cancelled', frameTimes: [], keyframeTimes: [] });
@@ -386,7 +387,7 @@ export function AegVideoStage({ onPositionDoubleClick, aegPlayRes, aegPlaybackRa
         setAegVideoFrameIndex({ frameTimes: times, audioKeyframeMarkers }, mediaID, vs.sourceRevision);
         setAegFrameData({ status: 'ready', frameTimes: times, keyframeTimes });
       } catch {
-        if (!cancelled) {
+        if (!cancelled && isCurrentEditorSession(identity)) {
           clearAegVideoFrameTimes();
           setAegFrameData(current => ({
             status: frameIndexCancelRequestedRef.current || current.status === 'cancelling' ? 'cancelled' : 'error',

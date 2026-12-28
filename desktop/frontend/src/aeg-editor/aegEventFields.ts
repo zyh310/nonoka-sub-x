@@ -447,14 +447,21 @@ export function aegEventCharacterCount(text: string, options: AegCharacterCountO
 }
 
 /** 与 SubsEditBox::CommitText 相同，编辑框内容覆盖整个选择集，而非仅活动行。 */
-export function applyAegEventTextEdit(document: SharedSubtitleDocument, eventIDs: readonly string[], text: string): SharedAssEvent[] {
-  const byID = new Map(document.events.map(event => [event.id, event]));
-  const events = [...new Set(eventIDs)].map(id => {
-    const event = byID.get(id);
-    if (!event) throw new Error(`未知的 ASS 事件 ${id}`);
-    return event;
-  });
-  for (const event of events) updateAssEvent(document, event.id, { text });
+export function applyAegEventTextEdit(
+  document: SharedSubtitleDocument, eventIDs: readonly string[], text: string, beforeEdit?: () => void,
+): SharedAssEvent[] {
+  const ids = new Set(eventIDs);
+  const targets = new Map<string, SharedAssEvent>();
+  for (const event of document.events) {
+    if (ids.has(event.id)) targets.set(event.id, event);
+    if (targets.size === ids.size) break;
+  }
+  const missingID = eventIDs.find(id => !targets.has(id));
+  if (missingID !== undefined) throw new Error(`未知的 ASS 事件 ${missingID}`);
+  const events = [...targets.values()];
+  if (!events.some(event => event.text !== text)) return [];
+  beforeEdit?.();
+  for (const event of events) event.text = text;
   resetAegTimeEditSession(document);
   return events;
 }

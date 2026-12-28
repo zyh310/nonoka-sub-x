@@ -74,13 +74,13 @@ export function captureEditorSession(): AegSessionIdentity {
 }
 
 export function beginDocumentLoad(): AegSessionIdentity {
-  editorSession.set(state => ({ documentLoadRequestGeneration: state.documentLoadRequestGeneration + 1 }));
+  editorSession.set(state => ({ document: null, documentLoadRequestGeneration: state.documentLoadRequestGeneration + 1 }));
   return captureEditorSession();
 }
 
 export function isCurrentEditorSession(identity: AegSessionIdentity): boolean {
   const current = captureEditorSession();
-  return current.mediaID === identity.mediaID && current.documentID === identity.documentID
+  return !leaving && current.mediaID === identity.mediaID && current.documentID === identity.documentID
     && current.sessionGeneration === identity.sessionGeneration
     && current.documentLoadRequestGeneration === identity.documentLoadRequestGeneration;
 }
