@@ -299,7 +299,7 @@ export function AegColorPickerDialog({ colour, palette, onInput, onClose }: {
               <div className="aeg-color-value-column">
                 <h4>HSV</h4>
                 <NumberStepper label="色相 H" ariaLabel="H" value={hueByte} onChange={value => changeHsv(0, value)} />
-                <NumberStepper label="饱和 S" ariaLabel="S" value={saturationByte} onChange={value => changeHsv(1, value)} />
+                <NumberStepper label="饱和度 S" ariaLabel="S" value={saturationByte} onChange={value => changeHsv(1, value)} />
                 <NumberStepper label="明度 V" ariaLabel="V" value={valueByte} onChange={value => changeHsv(2, value)} />
               </div>
             </div>

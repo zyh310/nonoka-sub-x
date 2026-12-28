@@ -119,8 +119,8 @@ function AegInterfacePreferencesPage({ draft, updateDraft }: { draft: AegPrefere
     </fieldset>
     <fieldset className="aeg-preference-fieldset">
       <legend>字符计数</legend>
-      <label className="aeg-preference-number">每行字符上限
-        <input aria-label="每行字符上限" aria-describedby="aeg-character-limit-hint"
+      <label className="aeg-preference-number">每行最大字符数
+        <input aria-label="每行最大字符数" aria-describedby="aeg-character-limit-hint"
           type="number" min="0" max="1000" step="1" value={draft.characterOptions.limit}
           onChange={event => {
             const value = event.currentTarget.valueAsNumber;
@@ -139,7 +139,7 @@ function AegInterfacePreferencesPage({ draft, updateDraft }: { draft: AegPrefere
         onChange={event => {
           const ignorePunctuation = event.currentTarget.checked;
           updateDraft(current => ({ ...current, characterOptions: { ...current.characterOptions, ignorePunctuation } }));
-        }} />忽略标点</label>
+        }} />忽略标点符号</label>
     </fieldset>
   </>;
 }
@@ -155,7 +155,7 @@ const audioDisplayCheckboxes = [
   ["showDialogueKeyframes", "对白模式下显示关键帧"],
   ["showKaraokeKeyframes", "卡拉 OK 模式下显示关键帧"],
   ["showCursorTime", "显示光标所指的时间"],
-  ["showVideoPosition", "视频位置"],
+  ["showVideoPosition", "显示视频位置"],
   ["showSeconds", "秒刻度线"],
 ] as const;
 
@@ -214,8 +214,8 @@ function AegAudioPreferencesPage({ draft, updateDraft }: { draft: AegPreferences
         const autoFocus = event.currentTarget.checked;
         updateDraft(current => ({ ...current, audioOptions: { ...current.audioOptions, autoFocus } }));
       }} />鼠标悬停时聚焦音频区</label>
-    {leadInput("leadInMs", "默认开始提前（毫秒）")}
-    {leadInput("leadOutMs", "默认结束延后（毫秒）")}
+    {leadInput("leadInMs", "默认提前开始时间长度（毫秒）")}
+    {leadInput("leadOutMs", "默认延后结束时间长度（毫秒）")}
     <label className="aeg-preference-number aeg-audio-snap-distance"><span>标记会吸附的最大距离（像素）</span>
       <input aria-label="标记会吸附的最大距离（像素）" type="number" min="0" max="25" step="1"
         value={draft.audioOptions.snapDistancePixels}

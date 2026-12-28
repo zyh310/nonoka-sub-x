@@ -117,11 +117,11 @@ export function AegAutomationManagerModal() {
             </button>) : <p className="aeg-style-list-empty">没有已加载的脚本</p>}
           </div>
           <div className="aeg-automation-manager-actions">
-            <button type="button" className="btn" disabled={busy} onClick={() => void addScript()}>添加脚本…</button>
+            <button type="button" className="btn" disabled={busy} onClick={() => void addScript()}>载入脚本…</button>
             <button type="button" className="btn" disabled={busy || !selected || selected.autoload} onClick={removeScript}>移除</button>
-            <button type="button" className="btn" disabled={busy || !selected} onClick={() => selected && void act(() => automationAPI.reloadScript(selected.path), "重新加载失败")}>重新加载</button>
-            <button type="button" className="btn" disabled={busy} onClick={() => void act(() => automationAPI.reloadAll(), "重新加载全部脚本失败")}>全部重载</button>
-            <button type="button" className="btn" disabled={busy} onClick={() => void act(() => automationAPI.rescanAutoload(false), "扫描自动加载目录失败")}>重新扫描</button>
+            <button type="button" className="btn" disabled={busy || !selected} onClick={() => selected && void act(() => automationAPI.reloadScript(selected.path), "重新载入失败")}>重新载入</button>
+            <button type="button" className="btn" disabled={busy} onClick={() => void act(() => automationAPI.reloadAll(), "重新载入全部脚本失败")}>重新载入全部脚本</button>
+            <button type="button" className="btn" disabled={busy} onClick={() => void act(() => automationAPI.rescanAutoload(false), "扫描自动加载目录失败")}>重新扫描自动加载目录</button>
           </div>
         </section>
         <section className="aeg-automation-script-details" aria-label="脚本信息">

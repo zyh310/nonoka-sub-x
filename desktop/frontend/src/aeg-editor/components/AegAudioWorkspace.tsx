@@ -1642,7 +1642,7 @@ export function AegAudioWorkspace({ document, activeEventID, selectedEventIDs, v
       </div>
       <div className="aeg-audio-toolbar-group aeg-audio-auto-group" aria-label="自动选项">
         {autoOptionButton("audio/opt/autocommit", "自动提交", "auto-check")}
-        {autoOptionButton("audio/opt/autonext", "提交后下一行", "next-auto")}
+        {autoOptionButton("audio/opt/autonext", "提交后自动转至下一行", "next-auto")}
         {autoOptionButton("audio/opt/autoscroll", "自动滚动", "scroll-auto")}
       </div>
       <div className="aeg-audio-toolbar-group" aria-label="显示模式">

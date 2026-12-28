@@ -155,7 +155,7 @@ export function AegStyleManagerModal() {
 
   useLayoutEffect(() => {
     if (!open || catalogState.loaded || !currentDocument) return;
-    void loadAegStyleCatalogs().catch(error => toast(`样式仓库加载失败：${errorText(error)}`));
+    void loadAegStyleCatalogs().catch(error => toast(`样式库加载失败：${errorText(error)}`));
   }, [open, catalogState.loaded, currentDocument]);
 
   useLayoutEffect(() => {
@@ -170,7 +170,7 @@ export function AegStyleManagerModal() {
     setCurrentSelection([active?.id ?? currentStyles[0]?.id].filter((id): id is string => !!id));
     if (savedName !== initialCatalog) setCurrentStorageName(initialCatalog);
     if (initialCatalog !== catalogState.selected) {
-      void persistAegStyleCatalogSelection(initialCatalog).catch(error => toast(`样式仓库选择未能保存：${errorText(error)}`));
+      void persistAegStyleCatalogSelection(initialCatalog).catch(error => toast(`样式库选择未能保存：${errorText(error)}`));
     }
   }, [open, catalogState.loaded, catalogState.catalogs, catalogState.selected, currentDocument, currentStyles, preferredStyle, catalogNames]);
 
@@ -275,7 +275,7 @@ export function AegStyleManagerModal() {
         setStorageSelection([]);
         setCurrentStorageName(name);
       }
-      toast(`样式仓库选择未能保存：${errorText(error)}`);
+      toast(`样式库选择未能保存：${errorText(error)}`);
     } finally {
       if (catalogGeneration.current === operationGeneration && managerGeneration.current === operationManagerGeneration) {
         setCatalogSwitchPending(false);
@@ -284,12 +284,12 @@ export function AegStyleManagerModal() {
   }
 
   async function createCatalog() {
-    const raw = await askText("新建样式仓库", "输入样式仓库名称：");
+    const raw = await askText("新建样式库", "输入样式库名称：");
     if (raw === null || !raw.trim()) return;
     await waitForAegStyleCatalogSaves();
     const name = raw.trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_");
     if (Object.keys(catalogs).some(existing => lower(existing) === lower(name))) {
-      toast("同名的样式仓库已经存在");
+      toast("同名的样式库已经存在");
       return;
     }
     const next = { ...aegStyleCatalogStore.get().savedCatalogs, [name]: "" };
@@ -302,7 +302,7 @@ export function AegStyleManagerModal() {
 
   async function deleteCatalog() {
     if (catalogNames.length <= 1 || !selectedCatalog) return;
-    const answer = await askChoice("删除样式仓库", `确定删除样式仓库“${selectedCatalog}”吗？`, [
+    const answer = await askChoice("删除样式库", `确定删除样式库“${selectedCatalog}”吗？`, [
       { label: "删除", value: "yes" }, { label: "取消", value: "no" },
     ]);
     if (answer !== "yes") return;
@@ -542,23 +542,23 @@ export function AegStyleManagerModal() {
         <button type="button" className="x-close" title="关闭" aria-label="关闭样式管理器" onClick={closeManager}>✕</button>
       </header>
       <div className="aeg-style-manager-catalog">
-        <label htmlFor="aeg-style-catalog">样式仓库</label>
+        <label htmlFor="aeg-style-catalog">样式库</label>
         <select id="aeg-style-catalog" value={selectedCatalog} disabled={!catalogState.loaded || !catalogNames.length || catalogSwitchPending}
           onChange={event => void selectCatalog(event.target.value)}>
           {catalogNames.map(name => <option key={name} value={name}>{name}</option>)}
         </select>
-        <button type="button" className="btn" disabled={catalogSwitchPending} onClick={() => void createCatalog().catch(error => toast(`新建样式仓库失败：${errorText(error)}`))}>新建</button>
-        <button type="button" className="btn" disabled={catalogNames.length <= 1 || catalogSwitchPending} onClick={() => void deleteCatalog().catch(error => toast(`删除样式仓库失败：${errorText(error)}`))}>删除</button>
+        <button type="button" className="btn" disabled={catalogSwitchPending} onClick={() => void createCatalog().catch(error => toast(`新建样式库失败：${errorText(error)}`))}>新建</button>
+        <button type="button" className="btn" disabled={catalogNames.length <= 1 || catalogSwitchPending} onClick={() => void deleteCatalog().catch(error => toast(`删除样式库失败：${errorText(error)}`))}>删除</button>
       </div>
-      {!catalogState.loaded || !catalogDocument ? <p className="aeg-style-manager-loading">正在载入样式仓库…</p> : <>
-        {catalogSwitchPending && <p className="aeg-style-manager-loading" role="status">正在切换样式仓库…</p>}
+      {!catalogState.loaded || !catalogDocument ? <p className="aeg-style-manager-loading">正在载入样式库…</p> : <>
+        {catalogSwitchPending && <p className="aeg-style-manager-loading" role="status">正在切换样式库…</p>}
         <div className="aeg-style-manager-columns" aria-busy={catalogSwitchPending} inert={catalogSwitchPending}>
-          <section className="aeg-style-manager-column storage" aria-label="仓库">
+          <section className="aeg-style-manager-column storage" aria-label="样式库">
             <div className="aeg-style-manager-list-row">
-              <StyleListPanel side="storage" title="仓库样式" styles={storageStyles} selected={storageSelection}
+              <StyleListPanel side="storage" title="样式库样式" styles={storageStyles} selected={storageSelection}
                 onSelection={(ids, anchor) => { setStorageSelection(ids); storageAnchor.current = anchor; }}
                 anchor={storageAnchor.current} onKeyDown={onListKeyDown} onDoubleClick={style => startEditor("storage", "edit", style)} />
-              <div className="aeg-style-manager-moves" aria-label="仓库样式排序">
+              <div className="aeg-style-manager-moves" aria-label="样式库样式排序">
                 <MoveButtons styles={storageStyles} selected={storageSelection} contiguous={storageContiguous}
                   onMove={move => void moveStyles("storage", storageSelection, move).catch(error => toast(`样式排序失败：${errorText(error)}`))} />
               </div>
@@ -666,10 +666,10 @@ function MoveButtons({ styles, selected, contiguous, onMove }: {
   const last = positions.at(-1) ?? -1;
   const canMove = selected.length > 0 && contiguous;
   return <>
-    <button type="button" title="上移" aria-label="上移" disabled={!canMove || first <= 0} onClick={() => onMove("up")}><StyleMoveIcon kind="up" /></button>
-    <button type="button" title="下移" aria-label="下移" disabled={!canMove || last >= styles.length - 1} onClick={() => onMove("down")}><StyleMoveIcon kind="down" /></button>
-    <button type="button" title="移到顶部" aria-label="移到顶部" disabled={!canMove || first <= 0} onClick={() => onMove("top")}><StyleMoveIcon kind="top" /></button>
-    <button type="button" title="移到底部" aria-label="移到底部" disabled={!canMove || last >= styles.length - 1} onClick={() => onMove("bottom")}><StyleMoveIcon kind="bottom" /></button>
+    <button type="button" title="上移样式" aria-label="上移样式" disabled={!canMove || first <= 0} onClick={() => onMove("up")}><StyleMoveIcon kind="up" /></button>
+    <button type="button" title="下移样式" aria-label="下移样式" disabled={!canMove || last >= styles.length - 1} onClick={() => onMove("down")}><StyleMoveIcon kind="down" /></button>
+    <button type="button" title="置顶样式" aria-label="置顶样式" disabled={!canMove || first <= 0} onClick={() => onMove("top")}><StyleMoveIcon kind="top" /></button>
+    <button type="button" title="置底样式" aria-label="置底样式" disabled={!canMove || last >= styles.length - 1} onClick={() => onMove("bottom")}><StyleMoveIcon kind="bottom" /></button>
     <button type="button" title="按名称排序" aria-label="按名称排序" disabled={styles.length < 2} onClick={() => onMove("sort")}><StyleMoveIcon kind="sort" /></button>
   </>;
 }
@@ -690,7 +690,7 @@ function ListActions({ side, count, onCross, onNew, onEdit, onCopy, onDelete, on
   side: "current" | "storage"; count: number; onCross(side: "current" | "storage"): void; onNew(): void; onEdit(): void; onCopy(): void;
   onDelete(): void; onImport?: () => void;
 }) {
-  const label = side === "storage" ? "复制到当前脚本 →" : "← 复制到仓库";
+  const label = side === "storage" ? "复制到当前脚本 →" : "← 复制到样式库";
   return <>
     <div className="aeg-style-manager-actions">
       <div className="aeg-style-manager-transfer-actions">
@@ -1156,7 +1156,7 @@ function AegStyleEditorModal({ session, workingDocument, fonts, onCancel, onAppl
     return [["bold", "粗体"], ["italic", "斜体"], ["underline", "下划线"], ["strikeout", "删除线"]] as const;
   }
   const colors = [
-    ["primarycolour", "主要颜色"], ["secondarycolour", "次要颜色"], ["outlinecolour", "边框"], ["backcolour", "阴影"],
+    ["primarycolour", "主要颜色"], ["secondarycolour", "次要颜色"], ["outlinecolour", "边框颜色"], ["backcolour", "阴影颜色"],
   ] as const;
 
   return <dialog ref={dialogRef} className="aeg-style-overlay-dialog aeg-style-editor-dialog"
@@ -1197,7 +1197,7 @@ function AegStyleEditorModal({ session, workingDocument, fonts, onCancel, onAppl
                         setFontMenuOpen(true);
                       }} onKeyDown={handleFontKeyDown} />
                     <button type="button" className="aeg-style-font-toggle" aria-label="展开字体列表"
-                      title="展开当前文档、样式仓库和已读取的本机字体" aria-expanded={fontMenuOpen}
+                      title="展开当前文档、样式库和已读取的本机字体" aria-expanded={fontMenuOpen}
                       onClick={() => fontMenuOpen ? setFontMenuOpen(false) : openFontList()}>
                       <span aria-hidden="true">▾</span>
                     </button>
@@ -1213,7 +1213,7 @@ function AegStyleEditorModal({ session, workingDocument, fonts, onCancel, onAppl
                   </div>
                 </div>
               </div>
-              <NumberEdit field="fontsize" label="字号" value={fields.fontsize} min={0} max={10000} minimumFractionDigits={0} showSpinButtons onChange={value => setField("fontsize", value)} />
+              <NumberEdit field="fontsize" label="字体大小" value={fields.fontsize} min={0} max={10000} minimumFractionDigits={0} showSpinButtons onChange={value => setField("fontsize", value)} />
             </div>
             {fontListError && <small className="aeg-style-font-error" role="status">{fontListError}</small>}
             <div className="aeg-style-flags">{flags().map(([key, label]) => <label key={key}>
@@ -1245,8 +1245,8 @@ function AegStyleEditorModal({ session, workingDocument, fonts, onCancel, onAppl
           <fieldset className="aeg-style-editor-group aeg-style-outline-group">
             <legend>边框</legend>
             <div className="aeg-style-outline-controls">
-              <NumberEdit field="outline" label="边框" value={fields.outline} min={0} max={1000} step="0.1" minimumFractionDigits={1} showSpinButtons onChange={value => setField("outline", value)} />
-              <NumberEdit field="shadow" label="阴影" value={fields.shadow} min={0} max={1000} step="0.1" minimumFractionDigits={1} showSpinButtons onChange={value => setField("shadow", value)} />
+              <NumberEdit field="outline" label="边框宽度" value={fields.outline} min={0} max={1000} step="0.1" minimumFractionDigits={1} showSpinButtons onChange={value => setField("outline", value)} />
+              <NumberEdit field="shadow" label="阴影距离" value={fields.shadow} min={0} max={1000} step="0.1" minimumFractionDigits={1} showSpinButtons onChange={value => setField("shadow", value)} />
               <label className="aeg-style-checkbox" title="使用不透明方框代替文字描边">
                 <input type="checkbox" aria-label="不透明背景" checked={fields.borderstyle === "3"}
                   onChange={event => setField("borderstyle", event.target.checked ? "3" : "1")} />

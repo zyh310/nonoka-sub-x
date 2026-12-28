@@ -227,7 +227,7 @@ export function AegEventForm({ document, active, text, onEdit, onEditStyle, canE
   const characterCount = aegEventCharacterCount(text, characterOptions);
   return <div className="aeg-event-form" aria-label="字幕事件元数据与时间">
     <div className="aeg-event-form-row aeg-event-metadata-row">
-      <label className="aeg-event-comment"><input type="checkbox" checked={active?.kind === "Comment"} disabled={disabled}
+      <label className="aeg-event-comment" title="将该行设为注释，注释行不会显示在屏幕上。"><input type="checkbox" checked={active?.kind === "Comment"} disabled={disabled}
         onChange={event => onEdit("comment", String(event.target.checked))} />注释</label>
       <div className="aeg-event-style">
         <CustomSelect compact className="aeg-event-style-select" ariaLabel="样式" emptyLabel="" value={activeStyleName ?? ""}

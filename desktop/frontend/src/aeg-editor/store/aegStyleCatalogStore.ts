@@ -49,14 +49,14 @@ export function loadAegStyleCatalogs(): Promise<AegStyleCatalogState> {
 /** Style Editor Apply mutates the live Store without committing catalog preferences. */
 export function applyAegStyleCatalogInMemory(name: string, ass: string) {
   const state = aegStyleCatalogStore.get();
-  if (!Object.hasOwn(state.catalogs, name)) throw new Error(`找不到样式仓库「${name}」`);
+  if (!Object.hasOwn(state.catalogs, name)) throw new Error(`找不到样式库「${name}」`);
   aegStyleCatalogStore.set({ ...state, catalogs: { ...state.catalogs, [name]: ass } });
 }
 
 /** Native OnChangeCatalog reloads the selected catalog from disk, discarding uncommitted Apply state. */
 export function reloadAegStyleCatalogFromSaved(name: string): Record<string, string> {
   const state = aegStyleCatalogStore.get();
-  if (!Object.hasOwn(state.savedCatalogs, name)) throw new Error(`找不到样式仓库「${name}」`);
+  if (!Object.hasOwn(state.savedCatalogs, name)) throw new Error(`找不到样式库「${name}」`);
   const catalogs = { ...state.savedCatalogs };
   aegStyleCatalogStore.set({ ...state, catalogs, selected: name });
   return catalogs;
@@ -64,7 +64,7 @@ export function reloadAegStyleCatalogFromSaved(name: string): Record<string, str
 
 export async function saveAegStyleCatalogs(catalogs: Record<string, string>, selected: string) {
   const snapshot = { ...catalogs };
-  if (!Object.hasOwn(snapshot, selected)) throw new Error(`找不到样式仓库「${selected}」`);
+  if (!Object.hasOwn(snapshot, selected)) throw new Error(`找不到样式库「${selected}」`);
   const save = catalogSaveQueue.then(async () => {
     await desktopPreferences.save({ aegStyleCatalogs: snapshot, aegStyleCatalog: selected });
     const persistedCatalogs = { ...snapshot };
@@ -84,7 +84,7 @@ export function waitForAegStyleCatalogSaves(): Promise<void> {
 export async function persistAegStyleCatalogSelection(selected: string) {
   const save = catalogSaveQueue.then(async () => {
     const catalogs = { ...aegStyleCatalogStore.get().savedCatalogs };
-    if (!Object.hasOwn(catalogs, selected)) throw new Error(`找不到样式仓库「${selected}」`);
+    if (!Object.hasOwn(catalogs, selected)) throw new Error(`找不到样式库「${selected}」`);
     await desktopPreferences.save({ aegStyleCatalogs: catalogs, aegStyleCatalog: selected });
     const state = { catalogs, savedCatalogs: { ...catalogs }, selected, loaded: true };
     aegStyleCatalogStore.set(state);

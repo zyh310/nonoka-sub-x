@@ -225,13 +225,13 @@ export function AegShiftTimesDialog({
             </div>
           </fieldset>
           <fieldset className="aeg-shift-times-group aeg-shift-times-radio-group">
-            <legend>影响行</legend>
+            <legend>应用于</legend>
             <label><input type="radio" name="aeg-shift-scope" value="all" checked={options.scope === "all"}
-              onChange={() => update("scope", "all")} /><span>全部行</span></label>
+              onChange={() => update("scope", "all")} /><span>所有行</span></label>
             <label><input type="radio" name="aeg-shift-scope" value="selected" disabled={!hasSelection}
               checked={options.scope === "selected"} onChange={() => update("scope", "selected")} /><span>所选行</span></label>
             <label><input type="radio" name="aeg-shift-scope" value="onward" disabled={!hasSelection}
-              checked={options.scope === "onward"} onChange={() => update("scope", "onward")} /><span>从选择行向后</span></label>
+              checked={options.scope === "onward"} onChange={() => update("scope", "onward")} /><span>所选行及其后续</span></label>
           </fieldset>
           <fieldset className="aeg-shift-times-group aeg-shift-times-radio-group">
             <legend>时间字段</legend>
@@ -244,7 +244,7 @@ export function AegShiftTimesDialog({
           </fieldset>
         </div>
         <fieldset className="aeg-shift-times-group aeg-shift-times-history">
-          <legend>从历史记录载入</legend>
+          <legend>从历史加载</legend>
           <div className="aeg-shift-history-list" role="listbox" aria-label="平移历史记录" aria-describedby="aeg-shift-history-hint">
             {visibleHistory.map((entry, index) => <button type="button" role="option" key={`${entry.filename}-${index}`}
               aria-selected={selectedHistoryIndex === index} className={selectedHistoryIndex === index ? "active" : ""}
@@ -254,7 +254,7 @@ export function AegShiftTimesDialog({
             {!visibleHistory.length && <span className="aeg-shift-history-empty">暂无历史记录</span>}
           </div>
           <span className="aeg-shift-history-hint" id="aeg-shift-history-hint">双击记录可载入参数，不会立即平移。</span>
-          <button type="button" className="btn aeg-shift-history-clear" onClick={clearHistory}>清空</button>
+          <button type="button" className="btn aeg-shift-history-clear" onClick={clearHistory}>清除</button>
         </fieldset>
       </div>
       <p className="aeg-shift-times-status" role="status" aria-live="polite">{message}</p>

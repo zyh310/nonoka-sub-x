@@ -37,9 +37,9 @@ export function AegPasteOverDialog({ initial, returnFocusRef, onConfirm, onCance
       <h3 id="aeg-paste-over-title">选择性粘贴</h3>
       <p>选择要从剪贴板覆盖到字幕表的字段。</p>
       <div className="aeg-paste-over-quick-actions">
-        <button type="button" onClick={() => setGroup(AEG_PASTE_OVER_FIELDS.map((_, index) => index))}>全选</button>
+        <button type="button" onClick={() => setGroup(AEG_PASTE_OVER_FIELDS.map((_, index) => index))}>全部</button>
         <button type="button" onClick={() => setGroup([])}>全不选</button>
-        <button type="button" onClick={() => setGroup([fieldIndex("start"), fieldIndex("end")])}>时间</button>
+        <button type="button" onClick={() => setGroup([fieldIndex("start"), fieldIndex("end")])}>时间轴</button>
         <button type="button" onClick={() => setGroup([fieldIndex("text")])}>文本</button>
       </div>
       <div className="aeg-paste-over-fields">

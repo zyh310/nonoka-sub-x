@@ -196,7 +196,7 @@ export function AegFindReplaceDialog({
     </div>
     <div className="aeg-find-replace-filters">
       <fieldset className="aeg-find-replace-choice">
-        <legend>搜索字段</legend>
+        <legend>在下列栏中搜索</legend>
         <div className="aeg-find-replace-choices">
           {fields.map(field => <label key={field.value}>
             <input type="radio" name="aeg-find-replace-field" value={field.value} checked={options.field === field.value}
@@ -206,7 +206,7 @@ export function AegFindReplaceDialog({
         </div>
       </fieldset>
       <fieldset className="aeg-find-replace-choice">
-        <legend>范围</legend>
+        <legend>限制</legend>
         <div className="aeg-find-replace-choices">
           {limits.map(limit => <label key={limit.value}>
             <input type="radio" name="aeg-find-replace-limit" value={limit.value} checked={options.limitTo === limit.value}

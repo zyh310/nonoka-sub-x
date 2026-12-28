@@ -202,7 +202,7 @@ test("New/Edit/Delete 与界面、编辑框、字符计数、Medusa 设置都等
   draft = preferences.addAegShortcutBinding(draft, "default", "subtitle/save", "Ctrl+Z");
   draft = preferences.addAegShortcutBinding(draft, "audio", "future/unknown-command", "Ctrl+F12");
   assert.deepEqual(draft.shortcuts.audio["future/unknown-command"], ["Ctrl+F12"]);
-  assert.equal(aegCommands.aegCommandDescription("app/options"), "配置Aegisub");
+  assert.equal(aegCommands.aegCommandDescription("app/options"), "打开 Aeg 选项");
   assert.equal(aegCommands.aegCommandDescription("audio/commit"), "提交所有在波形上对时间的更改");
   assert.equal(aegCommands.aegCommandDescription("future/unknown-command"), "'future/unknown-command' 不是一个有效的命令");
   draft = {
@@ -230,6 +230,20 @@ test("New/Edit/Delete 与界面、编辑框、字符计数、Medusa 设置都等
   assert.equal(persisted.get("nonoka-editor-shortcuts-v1"), nnkStorageBefore);
 
   nnkShortcuts.setEditorShortcut("nnk", "save", nnkSaveBefore);
+});
+
+test("排序与重组在菜单和快捷键目录中使用固定版术语", () => {
+  const subtitle = aegCommands.AEG_MAIN_MENUS.find(menu => menu.label === "字幕");
+  const sortMenus = subtitle.items.filter(item => item !== "-" && "items" in item && item.label.startsWith("排序"));
+  assert.deepEqual(sortMenus.map(menu => menu.label), ["排序所有行", "排序选择行"]);
+  for (const menu of sortMenus) {
+    assert.deepEqual(menu.items.map(item => item.label), ["开始时间", "结束时间", "样式名称", "说话人", "特效", "层"]);
+  }
+  const commands = new Map(aegCommands.AEG_COMMANDS.map(command => [command.id, command]));
+  assert.equal(commands.get("edit/line/recombine").label, "重组行");
+  assert.equal(commands.get("edit/line/split/by_karaoke").label, "分割行（按照卡拉OK）");
+  assert.equal(aegCommands.AEG_GRID_CONTEXT_LABELS["edit/line/recombine"], "重组行");
+  assert.equal(aegCommands.aegCommandDescription("video/frame/next/boundary"), "移至下一个字幕时间边界（开始或结束）");
 });
 
 test("丢弃未应用草稿后重开仍读取已保存值", () => {

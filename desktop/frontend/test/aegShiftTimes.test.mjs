@@ -248,8 +248,8 @@ test("the modeless dialog exposes the documented Chinese controls", async () => 
   }));
 
   for (const label of [
-    "平移时间", "时间：", "帧：", "延后", "提前", "全部行", "所选行", "从选择行向后",
-    "开始和结束时间", "仅开始时间", "仅结束时间", "历史记录", "清空", "确定", "取消", "帮助",
+    "平移时间", "时间：", "帧：", "延后", "提前", "应用于", "所有行", "所选行", "所选行及其后续",
+    "开始和结束时间", "仅开始时间", "仅结束时间", "从历史加载", "清除", "确定", "取消", "帮助",
   ]) assert.ok(markup.includes(label), `visible UI should contain ${label}`);
   assert.match(markup, /aria-modal="false"/);
 });
