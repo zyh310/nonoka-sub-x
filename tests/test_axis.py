@@ -110,6 +110,12 @@ class SpeakerTests(unittest.TestCase):
 
 
 class ImportProjectionTests(unittest.TestCase):
+    def test_style_merge_accepts_a_bom_before_the_first_style(self) -> None:
+        for bom in ("", "\ufeff"):
+            with self.subTest(bom=bool(bom)):
+                merged = merge_ass_style_text("", bom + "Style: Sample,Arial,20")
+                self.assertIn("Style: Sample,Arial,20,", merged)
+
     def test_bilingual_rows_become_a_final_document(self) -> None:
         rows = [row(0, 1, "こんにちは", "你好"), row(1, 2, "またね", "回见")]
         document = axis_projection(rows, kind="bi", video_id="loc_1", title="片子")

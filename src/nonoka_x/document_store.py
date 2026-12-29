@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
+from .aeg_styles import retain_user_styles
+
 _ASS_SHA_RE = re.compile(r"^[0-9a-f]{16}$")
 
 
@@ -614,7 +616,7 @@ class DocumentStore:
                     if not isinstance(segment, Mapping):
                         continue
                     segment_id = segment.get("id")
-                    if not isinstance(segment_id, str) or not segment_id:
+                    if not isinstance(segment_id, str) or counts.get(segment_id) != 1:
                         continue
                     for side in ("ja", "zh"):
                         text = segment.get(side)
@@ -725,6 +727,12 @@ class DocumentStore:
             from .screen_text import merge_missing_styles
 
             styles = merge_missing_styles(str(styles), str(incoming["styles"]), sync_playres=True)
+        elif "aeg_document" in incoming and incoming.get("styles"):
+            # The incoming nodes refer to this sheet by name and occurrence.
+            # Keep it as the base and carry forward distinct user styles.
+            styles = retain_user_styles(
+                incoming["styles"], str(current.get("styles") or ""), incoming["aeg_document"]["nodes"]
+            )
         if styles is not None:
             incoming["styles"] = styles
         # An opened ASS file stays the base the export patches when a result replaces lines.

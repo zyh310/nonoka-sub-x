@@ -424,6 +424,12 @@ class LocalProviderTests(ProviderFixture):
         provider.shutdown()
 
     def test_aeg_task_projection_replaces_old_state_using_its_captured_policy(self) -> None:
+        self._assert_aeg_task_projection(preserve_user_state=False)
+
+    def test_aeg_task_projection_preserves_styles_needed_to_save_again(self) -> None:
+        self._assert_aeg_task_projection(preserve_user_state=True)
+
+    def _assert_aeg_task_projection(self, *, preserve_user_state: bool) -> None:
         provider = self.provider()
         video_id = "loc_aeg_project_whole_replace"
         old_aeg_document = {
@@ -437,22 +443,35 @@ class LocalProviderTests(ProviderFixture):
             "schema": 1, "subtitles": [{"id": "old-row", "t0": 0, "t1": 1, "ja": "old", "zh": "user edit"}],
             "tracks": [{"id": "manual", "name": "用户轨", "segs": [{"id": "manual-row", "zh": "manual"}]}],
             "track_meta": {"name": "旧默认轨"}, "effects": [{"track_id": "manual", "kind": "old-effect"}],
-            "styles": "[V4+ Styles]\nFormat: Name, Fontname\nStyle: Old,Arial\n",
+            "styles": (
+                "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, Bold, Alignment, Custom\n"
+                "Style: OLD,Arial,24,-1,7,keep\n"
+                "; NonokaStyleExt: OLD,linespacing=26,custom=keep\n"
+            ),
             "aeg_document": old_aeg_document,
         })
         event_format = ["Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text"]
-        source_styles = "[Script Info]\nScriptType: v4.00+\n[V4+ Styles]\nFormat: Name, Fontname\nStyle: Main,Arial\n[Events]\n"
+        source_styles = (
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: NEW,Arial,20\n"
+            "; NonokaStyleExt: NEW,linespacing=18\n[Events]\n"
+        )
         axis = {
             "kind": "ja", "aeg_source": True, "aeg_import": True, "source_styles": source_styles,
             "rows": [{"id": "source-row", "t0": 1, "t1": 2, "ja": "source", "zh": "",
-                      "source_ass_event_id": "source-event", "source_ass_style": "Main"}],
+                      "source_ass_event_id": "source-event", "source_ass_style": "NEW"}],
             "aeg_document": {
                 "schema": 1, "body_format": "ass",
                 "events": [{"id": "source-event", "kind": "Dialogue", "format": event_format,
                             "prefix": "Dialogue: ", "ending": "\n", "fields": {},
                             "segment_id": "source-row", "side": "ja"}],
-                "nodes": [{"kind": "raw", "text": "[V4+ Styles]", "ending": "\n"},
-                          {"kind": "style", "name": "Main"},
+                "nodes": [{"kind": "raw", "text": "[Script Info]", "ending": "\n"},
+                          {"kind": "raw", "text": "PlayResX: 640", "ending": "\n"},
+                          {"kind": "raw", "text": "PlayResY: 360", "ending": "\n"},
+                          {"kind": "raw", "text": "[V4+ Styles]", "ending": "\n"},
+                          {"kind": "raw", "text": "Format: Name, Fontname, Fontsize", "ending": "\n"},
+                          {"kind": "style", "name": "NEW"},
+                          {"kind": "raw", "text": "; NonokaStyleExt: NEW,linespacing=18", "ending": "\n"},
                           {"kind": "raw", "text": "[Events]", "ending": "\n"},
                           {"kind": "event", "eventId": "source-event", "ending": "\n"}],
             },
@@ -461,10 +480,10 @@ class LocalProviderTests(ProviderFixture):
         provider.set_document_axis(video_id, {"axis": {
             "kind": "result-policy", "axis": axis, "result_mode": "replace",
             "target_document_id": video_id, "expected_revision": current["rev"],
-            "task_id": task_id, "preserve_user_state": False,
+            "task_id": task_id, "preserve_user_state": preserve_user_state,
         }})
         intent = provider._read_projection_intent(video_id)
-        self.assertIs(intent["preserve_user_state"], False)
+        self.assertIs(intent["preserve_user_state"], preserve_user_state)
 
         result = provider.project_contents({
             "video_id": video_id, "task_id": task_id,
@@ -476,9 +495,7 @@ class LocalProviderTests(ProviderFixture):
 
         self.assertEqual(result["document_id"], video_id)
         self.assertEqual(result["rev"], current["rev"] + 1)
-        self.assertEqual(result["tracks"], [])
-        self.assertEqual(result["styles"], source_styles)
-        self.assertNotIn("Style: Old", result["styles"])
+        self.assertNotIn("ass_import", result)
         self.assertEqual(result["aeg_document"]["events"][0]["id"], "source-event")
         self.assertTrue(any(event.get("segment_id") == "source-row" and event.get("side") == "zh"
                             for event in result["aeg_document"]["events"]))
@@ -488,6 +505,35 @@ class LocalProviderTests(ProviderFixture):
         archived = json.loads(history.read_text(encoding="utf-8"))
         self.assertEqual(archived["tracks"][0]["id"], "manual")
         self.assertEqual(archived["styles"], current["styles"])
+        if not preserve_user_state:
+            self.assertEqual(result["tracks"], [])
+            self.assertEqual(result["styles"], source_styles)
+            return
+
+        reopened = provider.document(video_id)
+        # The save validator resolves the Style node against the persisted sheet.
+        saved = provider.save_document(video_id, {
+            "rev": reopened["rev"],
+            "subtitles": reopened["subtitles"],
+            "tracks": reopened["tracks"],
+            "styles": reopened["styles"],
+            "aeg_document": reopened["aeg_document"],
+        })
+        self.assertEqual(saved["rev"], current["rev"] + 2)
+        self.assertEqual(saved["tracks"], current["tracks"])
+        self.assertEqual(saved["effects"], current["effects"])
+        self.assertEqual(saved["subtitles"][0]["style"]["ja"], "NEW")
+        self.assertIn("Style: NEW,Arial,20,0,2,\n", saved["styles"])
+        self.assertIn("Style: OLD,Arial,24,-1,7,keep\n", saved["styles"])
+        self.assertIn("; NonokaStyleExt: NEW,linespacing=18\n", saved["styles"])
+        self.assertIn("; NonokaStyleExt: OLD,linespacing=26,custom=keep\n", saved["styles"])
+        self.assertIn("PlayResX: 640\nPlayResY: 360\n", saved["styles"])
+        extension = provider.document(video_id)["aeg_document"]
+        self.assertEqual(extension, result["aeg_document"])
+        self.assertIn({"kind": "style", "name": "OLD"}, extension["nodes"])
+        self.assertIn({
+            "kind": "raw", "text": "; NonokaStyleExt: OLD,linespacing=26,custom=keep", "ending": "\n",
+        }, extension["nodes"])
         provider.shutdown()
 
     def test_aeg_empty_ass_axis_keeps_source_playres_on_task_projection(self) -> None:

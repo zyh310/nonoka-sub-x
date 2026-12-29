@@ -22,6 +22,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from nonoka_x import document_store
+from nonoka_x.aeg_styles import AegStyleMergeError
 from nonoka_x.document_store import DocumentStore, RevisionConflict, _atomic_json
 
 
@@ -322,6 +323,59 @@ def test_replacing_aeg_bound_rows_drops_stale_bindings_and_keeps_new_result(tmp_
     assert any(node.get("eventId") == events[0]["id"] for node in replaced["aeg_document"]["nodes"])
     assert store.read("loc_aeg_reimport")["subtitles"] == replaced["subtitles"]
 
+
+
+def test_result_binds_only_rows_with_unique_ids(tmp_path: Path) -> None:
+    store = DocumentStore(tmp_path)
+    video_id = "loc_aeg_unique_result_rows"
+    current = store.create(video_id, {
+        "schema": 1,
+        "subtitles": [],
+        "tracks": [],
+        "aeg_document": {"schema": 1, "body_format": "ass", "events": [], "nodes": []},
+    })
+    projection = {
+        "schema": 1,
+        "subtitles": [
+            {"id": "x", "t0": 1, "t1": 2, "ja": "one"},
+            {"id": "x", "t0": 2, "t1": 3, "ja": "two"},
+        ],
+        "tracks": [],
+    }
+    result = store.apply_result(video_id, projection, result_mode="replace", expected_revision=current["rev"])
+    assert result["subtitles"] == projection["subtitles"]
+    assert result["aeg_document"]["events"] == []
+    assert result["aeg_document"]["nodes"] == []
+
+    # Unambiguous rows still acquire an Event and a matching node.
+    projection["subtitles"][1]["id"] = "y"
+    result = store.apply_result(video_id, projection, result_mode="replace", expected_revision=result["rev"])
+    extension = store.read(video_id)["aeg_document"]
+    assert [(event["segment_id"], event["side"]) for event in extension["events"]] == [
+        ("x", "ja"), ("y", "ja"),
+    ]
+    assert [node["eventId"] for node in extension["nodes"] if node["kind"] == "event"] == [
+        event["id"] for event in extension["events"]
+    ]
+
+
+def test_result_does_not_overwrite_current_sheet_when_style_fields_cannot_merge(tmp_path: Path) -> None:
+    store = DocumentStore(tmp_path)
+    video_id = "loc_aeg_conflicting_style_formats"
+    current = store.create(video_id, {
+        "schema": 1, "subtitles": [], "tracks": [],
+        "styles": "[V4+ Styles]\nFormat: Name, OldField\nStyle: OLD,first,second\n",
+    })
+    with pytest.raises(AegStyleMergeError, match="Format"):
+        store.apply_result(video_id, {
+            "schema": 1, "subtitles": [], "tracks": [],
+            "styles": "[V4+ Styles]\nFormat: Name, NewField\nStyle: NEW,alpha,beta\n",
+            "aeg_document": {
+                "schema": 1, "body_format": "ass", "events": [],
+                "nodes": [{"kind": "style", "name": "NEW"}],
+            },
+        }, result_mode="replace", expected_revision=current["rev"])
+    assert store.read(video_id) == current
 
 
 def test_a_reader_that_lets_go_does_not_fail_the_write(tmp_path: Path) -> None:

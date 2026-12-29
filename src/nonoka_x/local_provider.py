@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
+from .aeg_styles import AegStyleMergeError, shared_style_names
 from .axis import (
     AxisError,
     GENERATED_TRACK_PREFIXES,
@@ -217,7 +218,7 @@ def _validate_aeg_document_extension(
         elif not isinstance(event.get("text"), str):
             invalid("未关联的 Aeg Event 缺少 Text")
 
-    shared_style_names = _aeg_ass_style_names(styles)
+    style_names = shared_style_names(styles)
     for node in arrays["nodes"]:
         if not isinstance(node, Mapping):
             invalid("文档 aeg_document 包含无效节点")
@@ -233,7 +234,7 @@ def _validate_aeg_document_extension(
         elif kind == "style":
             if "styleId" in node or not isinstance(node.get("name"), str):
                 invalid("文档 aeg_document 的 Style 节点必须按名称引用")
-            matches = [name for name in shared_style_names if name == node["name"]]
+            matches = [name for name in style_names if name == node["name"]]
             occurrence = node.get("occurrence")
             if not matches:
                 invalid("文档 aeg_document 节点引用了共同样式表中不存在的 Style")
@@ -256,54 +257,6 @@ def _validate_aeg_document_extension(
         raise ProviderError("invalid_document", "文档 aeg_document 不能编码为 JSON") from exc
     if len(encoded) > _MAX_AEG_DOCUMENT_BYTES:
         invalid("文档 aeg_document 超过 16 MB")
-
-
-def _aeg_ass_style_names(styles: Any) -> list[str]:
-    if not isinstance(styles, str):
-        return []
-    style_sections = {"v4+ styles", "v4.00+ styles", "v4 styles"}
-    section = ""
-    style_format: list[str] = []
-    names: list[str] = []
-    for raw_line in styles.splitlines():
-        line = raw_line.strip()
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip().casefold()
-            if section not in style_sections:
-                style_format = []
-            continue
-        if section not in style_sections:
-            continue
-        key, separator, body = line.partition(":")
-        if not separator:
-            continue
-        field = key.strip().casefold()
-        if field == "format":
-            style_format = [name.strip().casefold() for name in body.split(",") if name.strip()]
-            continue
-        if field != "style" or "name" not in style_format:
-            continue
-        values: list[str] = []
-        cursor = 0
-        if len(style_format) <= 1:
-            values = [body]
-        else:
-            for _ in range(len(style_format) - 1):
-                separator = body.find(",", cursor)
-                if separator < 0:
-                    values.append(body[cursor:])
-                    values.extend("" for _ in range(len(style_format) - len(values)))
-                    break
-                values.append(body[cursor:separator])
-                cursor = separator + 1
-            else:
-                values.append(body[cursor:])
-        name_index = len(style_format) - 1 - style_format[::-1].index("name")
-        if name_index >= len(values):
-            continue
-        name = values[name_index].strip()
-        names.append(name)
-    return names
 
 
 def utc_now() -> str:
@@ -2880,6 +2833,8 @@ class LocalProvider:
             )
         except RevisionConflict as exc:
             raise ProviderError("revision_conflict", str(exc), http_status=409) from exc
+        except AegStyleMergeError as exc:
+            raise ProviderError("invalid_document", str(exc)) from exc
         # Nothing was decoded for this video, so no waveform exists yet. The
         # editor's timeline falls back to a synthetic envelope without one,
         # which is exactly the case an import lands in most often.
@@ -3743,6 +3698,8 @@ class LocalProvider:
             )
         except RevisionConflict as exc:
             raise ProviderError("revision_conflict", str(exc), http_status=409) from exc
+        except AegStyleMergeError as exc:
+            raise ProviderError("invalid_document", str(exc)) from exc
 
     def _described(self, manifest: Mapping[str, Any]) -> Mapping[str, Any]:
         """The manifest of a task no correction took further, with the correction engine's `correction.json` added.

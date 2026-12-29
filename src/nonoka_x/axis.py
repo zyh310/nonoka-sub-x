@@ -103,7 +103,7 @@ def merge_ass_style_text(current: str, incoming: str) -> str:
         order: list[str] = []
         styles: dict[str, dict[str, str]] = {}
         play_res: dict[str, str] = {}
-        for raw_line in (text or "").splitlines():
+        for raw_line in (text or "").removeprefix("\ufeff").splitlines():
             line = raw_line.strip()
             lowered = line.lower()
             if lowered.startswith("[events]"):
