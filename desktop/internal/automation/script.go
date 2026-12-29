@@ -17,6 +17,7 @@ type scriptBundle struct {
 	id             string
 	entryPath      string
 	entryRelative  string
+	bundledEntry   bool
 	files          luaFiles
 	userInclude    luaFiles
 	bundledInclude luaFiles
@@ -66,6 +67,14 @@ func (s *Service) readScriptBundle(path string) (*scriptBundle, error) {
 		return nil, errors.New("Automation script must be inside its script directory")
 	}
 	entryRelative = filepath.ToSlash(entryRelative)
+	bundledEntry := false
+	if s.bundledAutoload != "" {
+		// Both the bundled and user autoload lists mark entries as Autoload.
+		// The resolved entry directory identifies the bundled source.
+		if bundledAutoload, resolveErr := filepath.EvalSymlinks(s.bundledAutoload); resolveErr == nil {
+			bundledEntry = sameScriptPath(root, bundledAutoload)
+		}
+	}
 	files, err := readLuaTree(root, false)
 	if err != nil {
 		return nil, fmt.Errorf("read Automation script bundle: %w", err)
@@ -108,7 +117,7 @@ func (s *Service) readScriptBundle(path string) (*scriptBundle, error) {
 	}
 	return &scriptBundle{
 		id: hex.EncodeToString(hash.Sum(nil)), entryPath: entryPath, entryRelative: entryRelative,
-		files: files, userInclude: userInclude, bundledInclude: bundledInclude, runtime: runtime,
+		bundledEntry: bundledEntry, files: files, userInclude: userInclude, bundledInclude: bundledInclude, runtime: runtime,
 	}, nil
 }
 

@@ -1201,6 +1201,93 @@ func TestMacroStartsOnlyForAnUncancelledReservationAndSelectedScript(t *testing.
 	}
 }
 
+func TestAutomationModulePrecedenceFollowsScriptOrigin(t *testing.T) {
+	bundled := t.TempDir()
+	service, err := NewService(Config{
+		DataDirectory: t.TempDir(), RuntimeDirectory: testLuaRuntimeDirectory(t), AutomationDirectory: bundled,
+		ConfirmTrust: confirmTestTrust,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundledAutoload := filepath.Join(bundled, "autoload")
+	bundledInclude := filepath.Join(bundled, "include")
+	userPaths := service.AutomationDirectories()
+	for _, root := range []string{bundledAutoload, bundledInclude, userPaths["autoload"], userPaths["include"]} {
+		if err := os.MkdirAll(filepath.Join(root, "fixture"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, root := range []string{bundledAutoload, userPaths["autoload"]} {
+		writeLua(t, filepath.Join(root, "fixture", "all_roots.lua"), `return "local"`)
+	}
+	for _, name := range []string{"all_roots", "same_name", "user_only"} {
+		writeLua(t, filepath.Join(userPaths["include"], "fixture", name+".lua"), `return "user"`)
+	}
+	for _, name := range []string{"all_roots", "same_name", "bundled_only"} {
+		writeLua(t, filepath.Join(bundledInclude, "fixture", name+".lua"), `return "bundled"`)
+	}
+	const script = `
+local function module_sources()
+  local sources = {}
+  for _, name in ipairs({ "all_roots", "same_name", "bundled_only", "user_only" }) do
+    sources[#sources + 1] = include("fixture/" .. name .. ".lua")
+    sources[#sources + 1] = require("fixture." .. name)
+  end
+  return table.concat(sources, " ")
+end
+script_name = module_sources()
+aegisub.register_macro("Module sources", "", function()
+  print(module_sources())
+end)
+`
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{"bundled", filepath.Join(bundledAutoload, "module-sources.lua"), "bundled bundled bundled bundled bundled bundled user user"},
+		{"user autoload", filepath.Join(userPaths["autoload"], "module-sources.lua"), "local local user user bundled bundled user user"},
+	}
+	for _, tc := range cases {
+		writeLua(t, tc.path, script)
+	}
+	service.RescanAutoload(false)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, trusted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("trusted=%t", trusted), func(t *testing.T) {
+					if trusted {
+						if _, err := grantTestTrust(t, service, tc.path); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := service.ReloadScript(tc.path); err != nil {
+							t.Fatal(err)
+						}
+					}
+					info, exists := service.scriptAtPath(tc.path)
+					if !exists || !info.Loaded || !info.Autoload || info.Trusted != trusted {
+						t.Fatalf("autoloaded script: %+v", info)
+					}
+					if info.Name != tc.want {
+						t.Errorf("registration loaded %q, want %q", info.Name, tc.want)
+					}
+					result, err := runTestMacro(t, service, RunMacroRequest{
+						RunID: t.Name(), Path: tc.path, MacroName: "Module sources",
+						InputJSON: `{"lines":[],"selection":[],"active":0}`,
+					})
+					if err != nil || result.Trusted != trusted {
+						t.Fatalf("run registered macro: %+v (%v)", result, err)
+					}
+					if got := strings.TrimSpace(result.Stdout); got != tc.want {
+						t.Errorf("macro loaded %q, want %q", got, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestInvalidUserIncludeIsReportedWithoutLoadingBundledNamesake(t *testing.T) {
 	bundled := t.TempDir()
 	include := filepath.Join(bundled, "include")

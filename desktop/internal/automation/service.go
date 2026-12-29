@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -515,7 +516,7 @@ func (s *Service) prepareAutomationCommand(bundle *scriptBundle, trusted bool, m
 	} else {
 		args = append(args, "sandbox")
 	}
-	args = append(args, filepath.ToSlash(bundledInclude))
+	args = append(args, filepath.ToSlash(bundledInclude), strconv.FormatBool(bundle.bundledEntry))
 	command := exec.Command(executable, args...)
 	command.Dir = workDirectory
 	if trusted {

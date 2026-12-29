@@ -7,6 +7,8 @@ local runtimeRoot = arguments[4]
 local userIncludeRoot = arguments[5]
 local inputPath = arguments[6]
 local bundledIncludeRoot = arguments[8]
+local bundledEntry = arguments[9] == "true"
+local protocolPath = arguments[10]
 arg = nil
 
 local hostIO = io
@@ -15,9 +17,9 @@ local originalLoadFile = loadfile
 local hostLoad = load
 local infinity = math.huge
 local protocol
-if arguments[9] then
-  local protocolMode = arguments[9]:sub(1, 1) == "/" and "wb" or "r+b"
-  protocol = assert(hostIO.open(arguments[9], protocolMode))
+if protocolPath then
+  local protocolMode = protocolPath:sub(1, 1) == "/" and "wb" or "r+b"
+  protocol = assert(hostIO.open(protocolPath, protocolMode))
 end
 
 local function jsonString(value)
@@ -172,8 +174,13 @@ local function loadBundleFile(root, relative)
   end
 end
 
+local moduleRoots = { scriptRoot, userIncludeRoot, bundledIncludeRoot, runtimeRoot }
+if bundledEntry then
+  moduleRoots = { bundledIncludeRoot, scriptRoot, userIncludeRoot, runtimeRoot }
+end
+
 local function resolveBundleFile(relative)
-  for _, root in ipairs({ scriptRoot, userIncludeRoot, bundledIncludeRoot, runtimeRoot }) do
+  for _, root in ipairs(moduleRoots) do
     local file, err = loadBundleFile(root, relative)
     if file or err then return file, err end
   end
@@ -187,16 +194,12 @@ scriptEnvironment.include = function(path)
 end
 
 if trusted then
-  package.path = table.concat({
-    join(scriptRoot, "?.lua"),
-    join(scriptRoot, "?/init.lua"),
-    join(userIncludeRoot, "?.lua"),
-    join(userIncludeRoot, "?/init.lua"),
-    join(bundledIncludeRoot, "?.lua"),
-    join(bundledIncludeRoot, "?/init.lua"),
-    join(runtimeRoot, "?.lua"),
-    join(runtimeRoot, "?/init.lua"),
-  }, ";")
+  local packagePaths = {}
+  for _, root in ipairs(moduleRoots) do
+    packagePaths[#packagePaths + 1] = join(root, "?.lua")
+    packagePaths[#packagePaths + 1] = join(root, "?/init.lua")
+  end
+  package.path = table.concat(packagePaths, ";")
   package.cpath = ""
 else
   local moduleCache, loading = {}, {}
