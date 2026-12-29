@@ -7,8 +7,9 @@
  */
 
 import { ASS_EVENT_FIELDS, ASS_FMT_DEFAULT, ASS_STYLE_FORMAT } from "./constants.ts";
+import { aegPlayResOf } from "./ass/file.ts";
 import {
-  FIELD_FALLBACK, composeSheet, CN_STYLE, ORIGIN_STYLE, resolveStyleIn,
+  FIELD_FALLBACK, composeSheet, CN_STYLE, ORIGIN_STYLE, parseStyleExtLine, resolveStyleIn,
 } from "./styles.ts";
 import {
   projectAssTextForNnk, replaceAssTextFromNnk,
@@ -1326,31 +1327,40 @@ export function exportAssDocument(
 /** Render one transient event line without inserting it into the document's event collection. */
 export const renderAssEventLine = (event: SharedAssEvent): string => renderEvent(event);
 
-/** Return the raw lines belonging to a section, preserving duplicate keys and their order. */
-function sharedAssRawSectionLines(document: SharedSubtitleDocument, targetSection: string): string[] {
+/** Return raw lines from the requested sections in source order, including headings. */
+function sharedAssRawSectionLines(document: SharedSubtitleDocument, ...targetSections: string[]): string[] {
   const lines: string[] = [];
   let section = "";
   for (const node of document.nodes) {
     if (node.kind !== "raw") continue;
     const heading = sectionName(node.text);
-    if (heading !== null) {
-      section = heading;
-      if (section === targetSection) lines.push(node.text);
-      continue;
-    }
-    if (section === targetSection) lines.push(node.text);
+    if (heading !== null) section = heading;
+    if (targetSections.includes(section)) lines.push(node.text);
   }
   return lines;
 }
 
-/** A normalized view of the source document's own Styles block for preview calculations. */
-export function sharedAssStylesText(document: SharedSubtitleDocument): string {
-  const playRes = new Map<string, string>();
+/** PlayRes used by the rendered ASS. Keep the last declaration as the renderers do. */
+export function sharedAssPlayRes(document: SharedSubtitleDocument): { x: number; y: number } {
+  const info = new Map<string, string>();
   for (const line of sharedAssRawSectionLines(document, "script info")) {
-    if (sectionName(line) !== null) continue;
     const match = /^\s*(playresx|playresy)\s*:\s*(.*?)\s*$/i.exec(line);
-    if (match) playRes.set(match[1].toLowerCase(), match[2]);
+    if (match) info.set(match[1].toLowerCase(), match[2]);
   }
+  return aegPlayResOf(info);
+}
+
+/** Shared style table for saving and preview calculations. */
+export function sharedAssStylesText(
+  document: SharedSubtitleDocument,
+  { includeStyleExtensions = false } = {},
+): string {
+  const playRes = sharedAssPlayRes(document);
+  // The persisted sheet carries NNK extensions. Aeg's native-style calculations ignore them.
+  const extensions = includeStyleExtensions
+    ? sharedAssRawSectionLines(document, "v4+ styles", "v4.00+ styles", "v4 styles")
+      .filter(line => parseStyleExtLine(line) !== null)
+    : [];
   const fallbackFormat = [
     "Name", "Fontname", "Fontsize", "PrimaryColour", "SecondaryColour", "OutlineColour", "BackColour",
     "Bold", "Italic", "Underline", "StrikeOut", "ScaleX", "ScaleY", "Spacing", "Angle",
@@ -1371,9 +1381,8 @@ export function sharedAssStylesText(document: SharedSubtitleDocument): string {
       ?? (keyOf(name) === "name" ? style.fields.name : "")).join(","));
   return [
     "[Script Info]",
-    ...(playRes.has("playresx") ? [`PlayResX: ${playRes.get("playresx")}`] : []),
-    ...(playRes.has("playresy") ? [`PlayResY: ${playRes.get("playresy")}`] : []),
-    "[V4+ Styles]", `Format: ${format.join(", ")}`, ...rows, "[Events]",
+    `PlayResX: ${playRes.x}`, `PlayResY: ${playRes.y}`,
+    "[V4+ Styles]", `Format: ${format.join(", ")}`, ...rows, ...extensions, "[Events]",
   ].join("\n");
 }
 

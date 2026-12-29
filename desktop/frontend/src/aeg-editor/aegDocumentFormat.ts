@@ -771,5 +771,5 @@ export function serializeAegSharedTrack(track: EditTrack): EditTrack {
 }
 
 export function commonStylesForAegDocument(document: SharedSubtitleDocument): string {
-  return sharedAssStylesText(document);
+  return sharedAssStylesText(document, { includeStyleExtensions: true });
 }

@@ -180,3 +180,13 @@ export function playResOf(file: AssFile): { x: number; y: number } {
   else if (!x) x = Math.round(y * 4 / 3);
   return { x, y };
 }
+
+/** AssFile::GetResolution in Aegisub 3.4.2 fills a missing axis using integer division. */
+export function aegPlayResOf(info: ReadonlyMap<string, string>): { x: number; y: number } {
+  const x = Number.parseInt(info.get("playresx") ?? "", 10) || 0;
+  const y = Number.parseInt(info.get("playresy") ?? "", 10) || 0;
+  if (x === 0 && y === 0) return { x: 384, y: 288 };
+  if (x === 0) return { x: y === 1024 ? 1280 : Math.trunc(y * 4 / 3), y };
+  if (y === 0) return { x, y: x === 1280 ? 1024 : Math.trunc(x * 3 / 4) };
+  return { x, y };
+}

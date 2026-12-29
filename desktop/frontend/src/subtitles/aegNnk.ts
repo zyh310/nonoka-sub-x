@@ -8,7 +8,8 @@ import { ASS_EVENT_FIELDS } from "./constants.ts";
 import { parseEventText, serializeEventText } from "./ass/eventText.ts";
 import { eventLaneAss, ranges } from "./ass/import.ts";
 import { openedAss, type OpenedAss } from "./ass/opened.ts";
-import { exportAssDocument, importAssDocument } from "./sharedDocument.ts";
+import { exportAssDocument, importAssDocument, sharedAssPlayRes } from "./sharedDocument.ts";
+import { formatStyleExtLine, parseSheet, parseStyleExtLine } from "./styles.ts";
 import type { Lang, LaneAss, SegmentAss } from "./types.ts";
 
 const sides = ["ja", "zh"] as const;
@@ -67,6 +68,11 @@ export function openAegForNnk(doc: EditDocument): OpenedAss {
     sha: doc.ass_import?.sha ?? "", file: doc.ass_import?.file ?? "",
     encoding: doc.ass_import?.encoding ?? "utf-8", bom: doc.ass_import?.bom ?? false, passthrough: [],
   });
+  // The native writer compares canvases before resampling passthrough events.
+  // Give it the Aeg source canvas even when a PlayRes axis was implicit.
+  const playRes = sharedAssPlayRes(shared);
+  opened.file.info.set("playresx", String(playRes.x));
+  opened.file.info.set("playresy", String(playRes.y));
   // Map exact emitted line indices for { kind: "event" } nodes so raw Dialogue/Comment
   // lines before Format: (or non-event lines) stay passthrough without shifting slots.
   const styleEndingById = new Map(shared.styles.map(style => [style.id, style.ending]));
@@ -201,9 +207,26 @@ function reconcileSlots(aeg: AegStoredDocument, groups: Map<string, AegStoredEve
   return { events, nodes };
 }
 
-/** Rebind style slots after an NNK style addition, deletion or rename. */
-function syncStyles(nodes: AegStoredNode[], styles: string): AegStoredNode[] {
+/** Track only NNK edits; older shared drafts can have source comments missing from the root sheet. */
+function changedStyleExtensions(previousStyles: string, styles: string) {
+  const previous = parseSheet(previousStyles).ext;
+  const current = parseSheet(styles).ext;
+  const changed = new Map<string, { keys: Set<string>; line: string | null }>();
+  for (const name of new Set([...Object.keys(previous), ...Object.keys(current)])) {
+    const before = previous[name] ?? {};
+    const after = current[name] ?? {};
+    const keys = new Set([...Object.keys(before), ...Object.keys(after)].filter(key => before[key] !== after[key]));
+    if (!keys.size) continue;
+    const values = Object.fromEntries(Object.entries(after).filter(([key]) => keys.has(key)));
+    changed.set(name, { keys, line: formatStyleExtLine(name, values) });
+  }
+  return changed;
+}
+
+/** Rebind style slots and update their raw extension comments after an NNK style edit. */
+function syncStyles(nodes: AegStoredNode[], previousStyles: string, styles: string): AegStoredNode[] {
   const sheet = importAssDocument(styles);
+  const extensions = changedStyleExtensions(previousStyles, styles);
   const names = sheet.styles.map(s => s.fields.name ?? "");
   const counts = new Map<string, number>();
   for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
@@ -250,13 +273,26 @@ function syncStyles(nodes: AegStoredNode[], styles: string): AegStoredNode[] {
           if (existingCols.length !== desiredStyleFormat.length) {
             nextNode = { ...node, text: "Format: " + desiredStyleFormat.join(", ") };
           }
+        } else if (inStyles && extensions.size) {
+          const extension = parseStyleExtLine(node.text);
+          const change = extension && extensions.get(extension.name);
+          if (extension && change && Object.keys(extension.ext).some(key => change.keys.has(key))) {
+            const untouched = Object.fromEntries(Object.entries(extension.ext).filter(([key]) => !change.keys.has(key)));
+            const replacement = formatStyleExtLine(extension.name, untouched);
+            if (!replacement) continue;
+            nextNode = { ...node, text: replacement };
+          }
         }
       }
       out.push(nextNode);
       if (node.kind === "raw" && inStyles && (at < 0 || /^\s*format\s*:/i.test(node.text))) at = out.length;
     }
   }
-  if (index === slots.length) return out;
+  const added: AegStoredNode[] = slots.slice(index);
+  for (const { line } of extensions.values()) {
+    if (line !== null) added.push({ kind: "raw", text: line, ending: "\n" });
+  }
+  if (!added.length) return out;
   if (at < 0) {
     at = out.findIndex(n => n.kind === "raw" && /^\s*\[events\]/i.test(n.text));
     if (at < 0) at = out.length;
@@ -264,7 +300,7 @@ function syncStyles(nodes: AegStoredNode[], styles: string): AegStoredNode[] {
       { kind: "raw", text: "Format: " + (desiredStyleFormat ?? ["Name", "Fontname", "Fontsize"]).join(", "), ending: "\n" });
     at += 2;
   }
-  return [...out.slice(0, at), ...slots.slice(index), ...out.slice(at)];
+  return [...out.slice(0, at), ...added, ...out.slice(at)];
 }
 
 /** Mutate only the packed copy. The live editor keeps plain text and immutable LaneAss objects. */
@@ -312,7 +348,7 @@ export function packAegRows(base: EditDocument, packed: EditDocument): EditDocum
       row.nnk_k_source_ass_karaoke_tag_signature = prev.nnk_k_source_ass_karaoke_tag_signature;
   }
   const result = reconcileSlots(aeg, groups, tail);
-  if (packed.styles !== base.styles) result.nodes = syncStyles(result.nodes, packed.styles ?? "");
+  if (packed.styles !== base.styles) result.nodes = syncStyles(result.nodes, base.styles ?? "", packed.styles ?? "");
   packed.aeg_document = { ...aeg, ...result };
   return packed;
 }

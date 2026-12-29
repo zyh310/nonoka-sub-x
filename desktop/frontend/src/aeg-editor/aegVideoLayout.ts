@@ -1,3 +1,5 @@
+import { aegPlayResOf, parseAssFile } from "../subtitles/ass/file.ts";
+
 export interface AegVideoSize {
   width: number;
   height: number;
@@ -10,35 +12,7 @@ export interface AegPlayRes {
 
 /** Apply AssFile::GetResolution's pinned Aegisub 3.4.2 Script Info fallback. */
 export function aegPlayResFromScriptInfo(scriptInfo: string): AegPlayRes {
-  let inScriptInfo = false;
-  let x = 0;
-  let y = 0;
-  let hasX = false;
-  let hasY = false;
-  for (const line of scriptInfo.split(/\r?\n/)) {
-    const section = /^\s*\[([^\]]+)\]\s*$/.exec(line);
-    if (section) {
-      inScriptInfo = section[1].trim().toLowerCase() === "script info";
-      continue;
-    }
-    if (!inScriptInfo) continue;
-    const resolution = /^\s*playres([xy])\s*:\s*(.*?)\s*$/i.exec(line);
-    if (!resolution) continue;
-    const value = Number.parseInt(resolution[2], 10) || 0;
-    if (resolution[1].toLowerCase() === "x") {
-      if (!hasX) x = value;
-      hasX = true;
-    }
-    else {
-      if (!hasY) y = value;
-      hasY = true;
-    }
-  }
-
-  if (x === 0 && y === 0) return { x: 384, y: 288 };
-  if (x === 0) return { x: y === 1024 ? 1280 : Math.trunc(y * 4 / 3), y };
-  if (y === 0) return { x, y: x === 1280 ? 1024 : Math.trunc(x * 3 / 4) };
-  return { x, y };
+  return aegPlayResOf(parseAssFile(scriptInfo).info);
 }
 
 export function aegVideoSizeAtZoom(source: AegVideoSize, zoom: number): AegVideoSize {
