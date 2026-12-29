@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -367,15 +368,26 @@ func (s *Service) handleMacroProtocol(ctx context.Context, processDone <-chan st
 			return errors.New("Automation request host is unavailable")
 		}
 		if message.Type == "textExtents" {
+			if message.Style == nil {
+				return errors.New("Automation text extents style must be an object")
+			}
 			s.eventEmitter("automation:text-extents", TextExtentsEvent{
 				RunID: run.frontendID, RequestID: message.RequestID, Style: message.Style, Text: message.Text,
 			})
 		} else {
 			kind := "display"
-			if message.Type == "fileOpen" {
+			switch message.Type {
+			case "dialog":
+				if message.Controls == nil || message.Buttons == nil {
+					return errors.New("Automation dialog controls and buttons must be arrays")
+				}
+			case "fileOpen":
 				kind = "file-open"
-			} else if message.Type == "fileSave" {
+			case "fileSave":
 				kind = "file-save"
+			}
+			if kind != "display" && message.Options == nil {
+				return errors.New("Automation file dialog options must be an object")
 			}
 			title := message.Title
 			if title == "" {
@@ -447,12 +459,16 @@ func luaLiteral(value any) (string, error) {
 	case string:
 		return luaQuote(item), nil
 	case json.Number:
-		if _, err := item.Float64(); err != nil {
+		number, err := item.Float64()
+		if math.IsNaN(number) || math.IsInf(number, 0) {
+			return "", errors.New("non-finite number in Automation payload")
+		}
+		if err != nil {
 			return "", fmt.Errorf("invalid number in Automation payload: %w", err)
 		}
 		return item.String(), nil
 	case float64:
-		if item != item || item > 1.7976931348623157e+308 || item < -1.7976931348623157e+308 {
+		if math.IsNaN(item) || math.IsInf(item, 0) {
 			return "", errors.New("non-finite number in Automation payload")
 		}
 		return strconv.FormatFloat(item, 'g', -1, 64), nil

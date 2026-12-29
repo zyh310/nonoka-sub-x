@@ -13,6 +13,7 @@ local hostIO = io
 if hostIO.stdin:read("*l") ~= "start" then error("Automation host did not start the worker", 0) end
 local originalLoadFile = loadfile
 local hostLoad = load
+local infinity = math.huge
 local protocol
 if arguments[9] then
   local protocolMode = arguments[9]:sub(1, 1) == "/" and "wb" or "r+b"
@@ -29,10 +30,29 @@ local function jsonString(value)
   end) .. '"'
 end
 
-local function encodeJSON(value)
+-- Lua uses the same empty table for JSON objects and arrays. Describe the
+-- protocol fields at their use sites, even when a script reuses one table.
+-- In a shape, index 1 describes array elements; named keys describe fields.
+local fileDialogShape = { options = { filters = { {} } } }
+local protocolShapes = {
+  registered = { metadata = {}, macros = { {} } },
+  dialog = { controls = { { items = { {} } } }, buttons = { {} } },
+  fileOpen = fileDialogShape,
+  fileSave = fileDialogShape,
+  textExtents = { style = {} },
+  result = { output = { lines = { {} }, selection = { {} } } },
+}
+
+local function encodeJSON(value, shape)
   local valueType = type(value)
   if valueType == "nil" then return "null" end
-  if valueType == "boolean" or valueType == "number" then return tostring(value) end
+  if valueType == "number" then
+    if value ~= value or value == infinity or value == -infinity then
+      error("non-finite number in Automation payload", 0)
+    end
+    return tostring(value)
+  end
+  if valueType == "boolean" then return tostring(value) end
   if valueType == "string" then return jsonString(value) end
   if valueType ~= "table" then return "null" end
 
@@ -42,21 +62,23 @@ local function encodeJSON(value)
     if type(key) ~= "number" or key < 1 or key % 1 ~= 0 then array = false; break end
     if key > count then count = key end
   end
+  local elementShape = shape and shape[1]
+  if array and count == 0 and shape and not elementShape then array = false end
   local parts = {}
   if array then
-    for index = 1, count do parts[index] = encodeJSON(value[index]) end
+    for index = 1, count do parts[index] = encodeJSON(value[index], elementShape) end
     return "[" .. table.concat(parts, ",") .. "]"
   end
   for key, item in pairs(value) do
     if type(key) == "string" then
-      parts[#parts + 1] = jsonString(key) .. ":" .. encodeJSON(item)
+      parts[#parts + 1] = jsonString(key) .. ":" .. encodeJSON(item, shape and shape[key])
     end
   end
   return "{" .. table.concat(parts, ",") .. "}"
 end
 
 local function emitProtocolMessage(message)
-  assert(protocol:write(encodeJSON(message), "\n"))
+  assert(protocol:write(encodeJSON(message, protocolShapes[message.type]), "\n"))
   assert(protocol:flush())
 end
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1278,6 +1279,120 @@ end)
 	}
 	if output.Lines[0]["text"] != `C:\\captured.ass` {
 		t.Fatalf("Lua did not receive the selected file path: %+v", output.Lines)
+	}
+}
+
+func TestMacroProtocolTableShapesAndFiniteNumbers(t *testing.T) {
+	var service *Service
+	var requests []string
+	service, err := NewService(Config{
+		DataDirectory:    t.TempDir(),
+		RuntimeDirectory: testLuaRuntimeDirectory(t),
+		EventEmitter: func(_ string, payload any) {
+			switch event := payload.(type) {
+			case DialogEvent:
+				if event.Title == "Reply Infinity" {
+					err := service.RespondMacroDialog(event.RunID, event.RequestID, DialogResponse{
+						Values: map[string]any{"number": math.Inf(1)},
+					})
+					if err != nil {
+						t.Errorf("submit dialog response: %v", err)
+					}
+					return
+				}
+				requests = append(requests, event.Kind)
+				if event.Kind == "file-open" && (event.Options == nil || len(event.Options) != 0) {
+					t.Errorf("dialog.open({}) did not send an empty options object: %#v", event.Options)
+				}
+				if event.Kind == "file-save" {
+					if filters, ok := event.Options["filters"].([]any); !ok || filters == nil || len(filters) != 0 {
+						t.Errorf("expected an empty filters array, got %#v", event.Options["filters"])
+					}
+				}
+				if event.Kind == "display" {
+					if event.Controls == nil || len(event.Buttons) != 2 {
+						t.Errorf("expected controls and default buttons arrays, got %+v", event)
+					}
+					if len(event.Controls) == 1 {
+						if items, ok := event.Controls[0]["items"].([]any); !ok || items == nil || len(items) != 0 {
+							t.Errorf("expected an empty items array, got %#v", event.Controls[0]["items"])
+						}
+					}
+				}
+				if err := service.RespondMacroDialog(event.RunID, event.RequestID, DialogResponse{}); err != nil {
+					t.Errorf("reply to %s: %v", event.Kind, err)
+				}
+			case TextExtentsEvent:
+				requests = append(requests, "textExtents")
+				if event.Style == nil || len(event.Style) != 0 || event.Text != "x" {
+					t.Errorf("expected empty style object and text, got %+v", event)
+				}
+				metrics := map[string]any{"width": 12.0, "height": 20.0, "descent": 2.0, "extlead": 0.0}
+				if err := service.RespondMacroDialog(event.RunID, event.RequestID, DialogResponse{Values: metrics}); err != nil {
+					t.Errorf("reply to text extents: %v", err)
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(t.TempDir(), "protocol-fixture.lua")
+	writeLua(t, entry, `
+local empty = {}
+aegisub.register_macro("Open", "", function() aegisub.dialog.open(empty) end)
+aegisub.register_macro("Measure", "", function() assert(aegisub.text_extents(empty, "x") == 12) end)
+aegisub.register_macro("Arrays", "", function()
+  aegisub.dialog.save({ filters = empty })
+  aegisub.dialog.display(empty, empty)
+  aegisub.dialog.display({{ class = "dropdown", items = empty }})
+  return empty, 0
+end)
+aegisub.register_macro("NaN", "", function() aegisub.progress.set(0 / 0) end)
+aegisub.register_macro("Infinity", "", function()
+  aegisub.dialog.display({{ class = "floatedit", value = math.huge }})
+end)
+aegisub.register_macro("Result Infinity", "", function() return { -math.huge }, 0 end)
+aegisub.register_macro("Reply Infinity", "", function() aegisub.dialog.display({}) end)
+`)
+	if info, err := service.LoadScript(entry, false); err != nil || !info.Loaded {
+		t.Fatalf("load protocol fixture: %+v %v", info, err)
+	}
+	const input = `{"lines":[],"selection":[],"active":0}`
+	for _, name := range []string{"NaN", "Infinity", "Result Infinity", "Reply Infinity"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := runTestMacro(t, service, RunMacroRequest{RunID: name, Path: entry, MacroName: name, InputJSON: input})
+			if err == nil || !strings.Contains(err.Error(), "non-finite number in Automation payload") {
+				t.Fatalf("expected a clear non-finite number error, got %v", err)
+			}
+		})
+	}
+	_, err = runTestMacro(t, service, RunMacroRequest{
+		RunID: "overflow", Path: entry, MacroName: "Arrays",
+		InputJSON: `{"lines":[],"selection":[],"active":0,"overflow":1e999}`,
+	})
+	if err == nil || !strings.Contains(err.Error(), "non-finite number in Automation payload") {
+		t.Errorf("expected a clear JSON input overflow error, got %v", err)
+	}
+	for _, name := range []string{"Open", "Measure"} {
+		_, err := runTestMacro(t, service, RunMacroRequest{RunID: name, Path: entry, MacroName: name, InputJSON: input})
+		if err != nil {
+			t.Errorf("valid %s after failed runs: %v", name, err)
+		}
+	}
+	result, err := runTestMacro(t, service, RunMacroRequest{RunID: "valid", Path: entry, MacroName: "Arrays", InputJSON: input})
+	if err != nil {
+		t.Fatalf("valid run after failed runs: %v", err)
+	}
+	if got := strings.Join(requests, ","); got != "file-open,textExtents,file-save,display,display" {
+		t.Errorf("unexpected requests: %s", got)
+	}
+	var output struct {
+		Lines     []any `json:"lines"`
+		Selection []int `json:"selection"`
+	}
+	if err := json.Unmarshal([]byte(result.OutputJSON), &output); err != nil || output.Lines == nil || output.Selection == nil {
+		t.Fatalf("expected lines and selection arrays: %s (%v)", result.OutputJSON, err)
 	}
 }
 

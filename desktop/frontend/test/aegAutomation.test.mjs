@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Call } from "@wailsio/runtime";
+import { Call, Events } from "@wailsio/runtime";
 
 import {
   applyAutomationOutput, automationControlColumnCount, automationControlPlacement, automationInput,
@@ -14,7 +14,7 @@ import {
   exportAssDocument, importAssDocument, insertAssEventCopiesAtOrder, setAssEventKind, setAssEventOrder,
 } from "../src/subtitles/sharedDocument.ts";
 import { automationTextExtents, resetFontMetrics } from "../src/subtitles/metrics.ts";
-import { automationAPI, automationStore } from "../src/bridge/automation.ts";
+import { automationAPI, automationStore, currentAutomationDialog, listenAutomationEvents } from "../src/bridge/automation.ts";
 
 const fixture = `[Script Info]\nTitle: Keep this metadata\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, VendorStyle\nStyle: Main,Arial,48,keep-style\n\n[Aegisub Extradata]\nData: 9,keep-extradata\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, VendorFlag, Text\nDialogue: 2,0:00:01.00,0:00:02.00,Main,Actor,0010,0020,0030,,keep-one,first line\nComment: 3,0:00:02.00,0:00:03.00,Main,,0000,0000,0000,,keep-two,second line\n`;
 
@@ -22,6 +22,75 @@ const headerRows = input => input.lines.filter(row => row.class === "info" || ro
 const eventRows = input => input.lines.filter(row => row.class === "dialogue" || row.class === "comment");
 const eventRow = (lines, id) => lines.find(row => row._nnk_id === id);
 const tableIndex = (lines, id) => lines.findIndex(row => row._nnk_id === id) + 1;
+
+test("concurrent macros keep dialog request order and release pending work when the surface unmounts", async t => {
+  const listeners = new Map();
+  t.mock.method(Events, "On", (name, callback) => {
+    listeners.set(name, callback);
+    return () => listeners.delete(name);
+  });
+  const runs = new Map();
+  const replies = [];
+  const cancellations = [];
+  t.mock.method(Call, "ByName", async (name, ...args) => {
+    switch (name.split(".").at(-1)) {
+      case "ReserveMacroRun": return;
+      case "RunMacro": {
+        const [request] = args;
+        const completion = Promise.withResolvers();
+        runs.set(request.macroName, { ...completion, id: request.runId });
+        return completion.promise;
+      }
+      case "RespondMacroDialog": replies.push(args); return;
+      case "CancelMacro": {
+        cancellations.push(args[0]);
+        [...runs.values()].find(run => run.id === args[0])?.reject(new Error("context canceled"));
+        return;
+      }
+      default: assert.fail(`Unexpected desktop method ${name}`);
+    }
+  });
+  const detach = listenAutomationEvents({});
+  const script = { id: "script-id", path: "C:/Macros/Concurrent.lua" };
+  const first = automationAPI.runMacro(script, "First", {});
+  const second = automationAPI.runMacro(script, "Second", {});
+  t.after(async () => {
+    for (const run of runs.values()) run.resolve({ scriptId: script.id });
+    await Promise.allSettled([first, second]);
+    detach();
+  });
+  await Promise.resolve();
+  const a = runs.get("First");
+  const b = runs.get("Second");
+  const dialog = (run, requestId) => {
+    const data = { runId: run.id, requestId, kind: "display", controls: [], buttons: ["OK"] };
+    listeners.get("automation:dialog")({ data });
+  };
+  dialog(a, "1");
+  dialog(b, "1");
+  const visible = () => currentAutomationDialog(automationStore.get());
+  assert.equal(visible()?.runId, a.id);
+
+  const response = { button: "OK", values: {} };
+  await automationAPI.respondDialog(a.id, "1", response);
+  dialog(a, "2");
+  assert.equal(visible()?.runId, b.id);
+  await automationAPI.respondDialog(b.id, "1", response);
+  assert.deepEqual(replies, [[a.id, "1", response], [b.id, "1", response]]);
+  dialog(b, "2");
+  assert.equal(visible()?.runId, a.id);
+  a.resolve({ scriptId: script.id });
+  await first;
+  assert.equal(visible()?.runId, b.id);
+
+  const cancelled = assert.rejects(second, /context canceled/);
+  detach();
+  await cancelled;
+  assert.deepEqual(cancellations, [b.id]);
+  assert.equal(visible(), null);
+  assert.deepEqual(automationStore.get().dialogRequests, {});
+  assert.equal(listeners.size, 0);
+});
 
 test("Automation manager applies only the authorization returned by the desktop", async t => {
   const selected = {

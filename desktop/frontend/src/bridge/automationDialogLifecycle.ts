@@ -5,37 +5,12 @@ export interface AutomationDialogRunState {
   dialogRequests: Readonly<Record<string, string>>;
 }
 
-export interface AutomationDialogRequest {
-  runId: string;
-  requestId: string;
-}
-
-export type AutomationDialogLifecycleAction<T extends AutomationDialogRequest> =
-  | { type: "request"; dialog: T; runState: AutomationDialogRunState }
-  | { type: "runs-changed"; runState: AutomationDialogRunState }
-  | { type: "dismiss"; runId: string; requestId: string };
-
 export function canRespondToAutomationDialog(runId: string, state: AutomationDialogRunState): boolean {
   return state.pendingRuns.has(runId) && !state.cancelRequestedRuns.has(runId);
 }
 
 export function canRespondToAutomationTextExtents(runId: string, state: AutomationDialogRunState): boolean {
   return canRespondToAutomationDialog(runId, state) || state.pendingMenuQueries?.has(runId) === true;
-}
-
-export function visibleAutomationDialog<T extends AutomationDialogRequest>(
-  dialog: T | null,
-  state: AutomationDialogRunState,
-): T | null {
-  return dialog && canRespondToAutomationDialog(dialog.runId, state)
-    && state.dialogRequests[dialog.runId] === dialog.requestId ? dialog : null;
-}
-
-export function shouldClearAutomationDialogValues<T extends AutomationDialogRequest>(
-  dialog: T | null,
-  state: Pick<AutomationDialogRunState, "pendingRuns" | "dialogRequests">,
-): boolean {
-  return !dialog || !state.pendingRuns.has(dialog.runId) || state.dialogRequests[dialog.runId] !== dialog.requestId;
 }
 
 function sendIfActive<TResponse>(
@@ -73,19 +48,4 @@ export function respondToAutomationTextExtentsIfActive<TResponse>(
 ): Promise<void> {
   return sendIfActive(canRespondToAutomationTextExtents(runId, state) && state.dialogRequests[runId] === requestId,
     runId, requestId, response, send);
-}
-
-export function reduceAutomationDialog<T extends AutomationDialogRequest>(
-  current: T | null,
-  action: AutomationDialogLifecycleAction<T>,
-): T | null {
-  switch (action.type) {
-    case "request":
-      return visibleAutomationDialog(action.dialog, action.runState) ? action.dialog : current;
-    case "runs-changed":
-      return current && (!action.runState.pendingRuns.has(current.runId)
-        || action.runState.dialogRequests[current.runId] !== current.requestId) ? null : current;
-    case "dismiss":
-      return current?.runId === action.runId && current.requestId === action.requestId ? null : current;
-  }
 }

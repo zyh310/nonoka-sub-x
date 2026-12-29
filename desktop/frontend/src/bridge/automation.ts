@@ -85,6 +85,7 @@ interface AutomationState {
   pendingMenuQueries: Set<string>;
   cancelRequestedRuns: Set<string>;
   dialogRequests: Record<string, string>;
+  dialogQueue: AutomationDialogEvent[];
   progress: Record<string, AutomationProgressEvent>;
   logs: Record<string, string[]>;
   displayRunId: string | null;
@@ -94,8 +95,13 @@ interface AutomationState {
 export const automationStore = createStore<AutomationState>({
   scripts: [], directories: { autoload: "", include: "" }, pendingRuns: new Set(), pendingMenuQueries: new Set(),
   cancelRequestedRuns: new Set(),
-  dialogRequests: {}, progress: {}, logs: {}, displayRunId: null, retainedRunId: null,
+  dialogRequests: {}, dialogQueue: [], progress: {}, logs: {}, displayRunId: null, retainedRunId: null,
 });
+
+export function currentAutomationDialog(state: AutomationState): AutomationDialogEvent | null {
+  const dialog = state.dialogQueue[0];
+  return dialog && canRespondToAutomationDialog(dialog.runId, state) ? dialog : null;
+}
 
 export const AUTOMATION_RUN_LOG_RETENTION_MS = 5_500;
 
@@ -191,6 +197,7 @@ export const automationRunStatus = {
     if (state.retainedRunId === runId && !keepVisible) cancelAutomationRunLogRetention(runId);
     automationStore.set({
       pendingRuns, cancelRequestedRuns, dialogRequests, logs, progress, displayRunId, retainedRunId,
+      dialogQueue: state.dialogQueue.filter(dialog => dialog.runId !== runId),
     });
     if (keepVisible) scheduleRetainedAutomationRunCleanup(runId);
   },
@@ -324,7 +331,10 @@ export const automationAPI = {
     }
     const dialogRequests = { ...state.dialogRequests };
     delete dialogRequests[runId];
-    automationStore.set({ dialogRequests });
+    automationStore.set({
+      dialogRequests,
+      dialogQueue: state.dialogQueue.filter(dialog => dialog.runId !== runId || dialog.requestId !== requestId),
+    });
     return respondToAutomationDialogIfActive(runId, requestId, response, state,
       (activeRunId, activeRequestId, activeResponse) =>
         method("RespondMacroDialog", activeRunId, activeRequestId, activeResponse) as Promise<void>);
@@ -410,7 +420,6 @@ function nativeFilters(value: unknown) {
 }
 
 export function listenAutomationEvents(handlers: {
-  dialog?: (event: AutomationDialogEvent) => void;
   progress?: (event: AutomationProgressEvent) => void;
   log?: (event: AutomationLogEvent) => void;
   textExtents?: (event: AutomationTextExtentsEvent) => void;
@@ -418,9 +427,12 @@ export function listenAutomationEvents(handlers: {
   const subscriptions = [
     Events.On("automation:dialog", event => {
       const value = event.data as AutomationDialogEvent;
-      if (!canRespondToAutomationDialog(value.runId, automationStore.get())) return;
-      automationStore.set(state => ({ dialogRequests: { ...state.dialogRequests, [value.runId]: value.requestId } }));
-      handlers.dialog?.(value);
+      const state = automationStore.get();
+      if (!canRespondToAutomationDialog(value.runId, state) || state.dialogRequests[value.runId] === value.requestId) return;
+      automationStore.set({
+        dialogRequests: { ...state.dialogRequests, [value.runId]: value.requestId },
+        dialogQueue: [...state.dialogQueue, value],
+      });
     }),
     Events.On("automation:text-extents", event => {
       const value = event.data as AutomationTextExtentsEvent;
@@ -439,5 +451,16 @@ export function listenAutomationEvents(handlers: {
       handlers.log?.(value);
     }),
   ];
-  return () => subscriptions.forEach(unsubscribe => unsubscribe());
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    subscriptions.forEach(unsubscribe => unsubscribe());
+    const { pendingRuns } = automationStore.get();
+    automationStore.set({ dialogQueue: [] });
+    for (const runId of pendingRuns) {
+      // Desktop editor close also cancels the worker if the window loses its bridge.
+      void automationAPI.cancelMacro(runId).catch(() => {});
+    }
+  };
 }

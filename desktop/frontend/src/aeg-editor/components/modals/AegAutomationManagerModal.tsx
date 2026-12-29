@@ -1,13 +1,11 @@
-import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { shallowEqual } from "../../../common/createStore.ts";
 import {
-  automationAPI, automationRunStatus, automationStore, listenAutomationEvents,
-  type AutomationDialogEvent, type AutomationScript,
+  automationAPI, automationRunStatus, automationStore, currentAutomationDialog, listenAutomationEvents,
+  type AutomationDialogEvent, type AutomationDialogResponse, type AutomationScript,
 } from "../../../bridge/automation.ts";
 import { automationTextExtents } from "../../../subtitles/metrics.ts";
-import {
-  canRespondToAutomationDialog, reduceAutomationDialog, shouldClearAutomationDialogValues, visibleAutomationDialog,
-} from "../../../bridge/automationDialogLifecycle.ts";
+import { canRespondToAutomationDialog } from "../../../bridge/automationDialogLifecycle.ts";
 import { automationControlColumnCount, automationControlPlacement } from "../../aegAutomation.ts";
 import { modalStore, toast } from "../../store/uiStore.ts";
 
@@ -160,16 +158,8 @@ export function AegAutomationManagerModal() {
 }
 
 export function AegAutomationDialog() {
-  const [dialog, dispatchDialog] = useReducer(reduceAutomationDialog<AutomationDialogEvent>, null);
-  const [values, setValues] = useState<Record<string, unknown>>({});
-  const pendingRuns = automationStore.use(state => state.pendingRuns);
-  const cancelRequestedRuns = automationStore.use(state => state.cancelRequestedRuns);
-  const dialogRequests = automationStore.use(state => state.dialogRequests);
-  const runState = { pendingRuns, cancelRequestedRuns, dialogRequests };
-  const activeDialog = visibleAutomationDialog(dialog, runState);
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const dialogButtons = activeDialog?.buttons.length ? activeDialog.buttons : ["OK", "Cancel"];
-  const localizeStandardButtons = !!activeDialog && (activeDialog.defaultButtons || activeDialog.buttons.length === 0);
+  const activeDialog = automationStore.use(currentAutomationDialog);
+  const [filePicker, setFilePicker] = useState<AutomationDialogEvent | null>(null);
 
   useEffect(() => listenAutomationEvents({ textExtents: event => {
       void automationTextExtents(event.style, event.text).then(metrics =>
@@ -178,74 +168,71 @@ export function AegAutomationDialog() {
           toast(`自动化文本测量失败：${errorText(error)}`, false, null, 5000);
           return automationAPI.respondTextExtents(event.runId, event.requestId, { button: "Cancel", values: {} });
         });
-    }, dialog: event => {
-      const currentRunState = automationStore.get();
-      if (!canRespondToAutomationDialog(event.runId, currentRunState)) return;
-      if (event.kind === "file-open" || event.kind === "file-save") {
-        const choose = event.kind === "file-open"
-          ? automationAPI.openMacroFile(event.options)
-          : automationAPI.saveMacroFile(event.options);
-        void choose.then(path => {
-          if (!canRespondToAutomationDialog(event.runId, automationStore.get())) return;
-          return automationAPI.respondDialog(event.runId, event.requestId, {
-            button: "OK", values: { path: Array.isArray(path) ? path.length ? path : null : path || null },
-          });
-        }).catch(error => {
-          if (!canRespondToAutomationDialog(event.runId, automationStore.get())) return;
-          toast(`自动化文件对话框失败：${errorText(error)}`, false, null, 5000);
-          void automationAPI.respondDialog(event.runId, event.requestId, { button: "Cancel", values: { path: null } })
-            .catch(responseError => {
-              if (canRespondToAutomationDialog(event.runId, automationStore.get())) {
-                toast(`自动化对话框响应失败：${errorText(responseError)}`, false, null, 5000);
-              }
-            });
-        });
-        return;
-      }
-      setValues(Object.fromEntries(event.controls.filter(control => typeof control.name === "string")
-        .map(control => [String(control.name), control.value ?? (control.class === "checkbox" ? false : "")])));
-      dispatchDialog({ type: "request", dialog: event, runState: currentRunState });
     } }), []);
 
   useEffect(() => {
-    dispatchDialog({ type: "runs-changed", runState: { pendingRuns, cancelRequestedRuns, dialogRequests } });
-  }, [pendingRuns, cancelRequestedRuns, dialogRequests]);
+    if (filePicker || !activeDialog || activeDialog.kind === "display") return;
+    setFilePicker(activeDialog);
+    void chooseAutomationFile(activeDialog).finally(() => setFilePicker(null));
+  }, [activeDialog, filePicker]);
 
-  useEffect(() => {
-    if (shouldClearAutomationDialogValues(dialog, { pendingRuns, dialogRequests })) setValues({});
-  }, [dialog, pendingRuns, dialogRequests]);
+  if (filePicker || !activeDialog || activeDialog.kind !== "display") return null;
+  return <AutomationParameterDialog key={`${activeDialog.runId}/${activeDialog.requestId}`} dialog={activeDialog} />;
+}
+
+async function chooseAutomationFile(dialog: AutomationDialogEvent) {
+  let response: AutomationDialogResponse;
+  try {
+    const path = dialog.kind === "file-open"
+      ? await automationAPI.openMacroFile(dialog.options)
+      : await automationAPI.saveMacroFile(dialog.options);
+    response = { button: "OK", values: { path: path?.length ? path : null } };
+  } catch (error) {
+    if (!canRespondToAutomationDialog(dialog.runId, automationStore.get())) return;
+    toast(`自动化文件对话框失败：${errorText(error)}`, false, null, 5000);
+    response = { button: "Cancel", values: { path: null } };
+  }
+  await respondToMacroDialog(dialog, response);
+}
+
+async function respondToMacroDialog(dialog: AutomationDialogEvent, response: AutomationDialogResponse) {
+  try {
+    await automationAPI.respondDialog(dialog.runId, dialog.requestId, response);
+  } catch (error) {
+    if (canRespondToAutomationDialog(dialog.runId, automationStore.get())) {
+      toast(`自动化对话框响应失败：${errorText(error)}`, false, null, 5000);
+      void automationAPI.cancelMacro(dialog.runId).catch(cancelError => toast(`停止宏失败：${errorText(cancelError)}`));
+    }
+  }
+}
+
+function AutomationParameterDialog({ dialog }: { dialog: AutomationDialogEvent }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [values, setValues] = useState<Record<string, unknown>>(() => Object.fromEntries(
+    dialog.controls.filter(control => typeof control.name === "string")
+      .map(control => [String(control.name), control.value ?? (control.class === "checkbox" ? false : "")]),
+  ));
+  const dialogButtons = dialog.buttons.length ? dialog.buttons : ["OK", "Cancel"];
+  const localizeStandardButtons = dialog.defaultButtons || dialog.buttons.length === 0;
+  const respond = (button: string) => void respondToMacroDialog(dialog, { button, values });
+  const setValue = (name: string, value: unknown) => setValues(current => ({ ...current, [name]: value }));
 
   useLayoutEffect(() => {
     const element = dialogRef.current;
-    if (!activeDialog || !element) return;
+    if (!element) return;
     element.showModal();
     return () => { if (element.open) element.close(); };
-  }, [activeDialog]);
-
-  const respond = (button: string) => {
-    if (!activeDialog || !canRespondToAutomationDialog(activeDialog.runId, automationStore.get())) return;
-    const current = activeDialog;
-    dispatchDialog({ type: "dismiss", runId: current.runId, requestId: current.requestId });
-    void automationAPI.respondDialog(current.runId, current.requestId, { button, values })
-      .catch(error => {
-        if (canRespondToAutomationDialog(current.runId, automationStore.get())) {
-          toast(`自动化对话框响应失败：${errorText(error)}`, false, null, 5000);
-        }
-      });
-  };
-  const setValue = (name: string, value: unknown) => setValues(current => ({ ...current, [name]: value }));
-  const cancelDialog = () => respond(activeDialog?.escapeButton ?? "");
-  if (!activeDialog) return null;
+  }, []);
 
   return <dialog ref={dialogRef} className="aeg-style-overlay-dialog aeg-automation-dialog"
-    aria-label={activeDialog.title || "自动化输入"} onCancel={event => { event.preventDefault(); cancelDialog(); }}
+    aria-label={dialog.title || "自动化输入"} onCancel={event => { event.preventDefault(); respond(dialog.escapeButton ?? ""); }}
     onKeyDown={event => event.stopPropagation()}>
     <form className="aeg-automation-dialog-box" onSubmit={event => event.preventDefault()}>
-      <header><h3>{activeDialog.title || "自动化"}</h3></header>
+      <header><h3>{dialog.title || "自动化"}</h3></header>
       <div className="aeg-automation-controls" style={{
-        gridTemplateColumns: `repeat(${automationControlColumnCount(activeDialog.controls)}, minmax(0, max-content))`,
+        gridTemplateColumns: `repeat(${automationControlColumnCount(dialog.controls)}, minmax(0, max-content))`,
       }}>
-        {activeDialog.controls.map((control, index) => {
+        {dialog.controls.map((control, index) => {
           const placement = automationControlPlacement(control);
           return <div key={`${String(control.name ?? control.class)}-${index}`} className="aeg-automation-control-cell"
             style={{ gridColumn: `${placement.column} / span ${placement.columnSpan}`,
@@ -256,8 +243,8 @@ export function AegAutomationDialog() {
         })}
       </div>
       <footer>
-        <button type="button" className="btn" onClick={() => void automationAPI.cancelMacro(activeDialog.runId).catch(error => {
-          if (automationStore.get().pendingRuns.has(activeDialog.runId)) toast(`停止宏失败：${errorText(error)}`);
+        <button type="button" className="btn" onClick={() => void automationAPI.cancelMacro(dialog.runId).catch(error => {
+          if (automationStore.get().pendingRuns.has(dialog.runId)) toast(`停止宏失败：${errorText(error)}`);
         })}>停止宏</button>
         <div className="aeg-automation-dialog-actions">
           {dialogButtons.map((button, index) => <button key={`${button}-${index}`} type="button"
