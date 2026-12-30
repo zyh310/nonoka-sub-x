@@ -163,18 +163,14 @@ type Service struct {
 	tileMu sync.Mutex
 	// The Aeg editor shares decoded audio and indexed frame timings with NNK's
 	// media views, keyed to the imported source identity.
-	audioCacheEpoch     uint64
-	audioPCM            map[string]audioPCMRange
-	spectrumMagnitudes  map[string]AudioSpectrumResult
-	audioFormatProbe    func(source string) (audioStreamFormat, error)
-	audioFormats        map[string]audioStreamFormatCacheEntry
-	audioFormatCalls    map[string]*audioStreamFormatCall
-	keyframes           map[string][]float64
-	frameTimes          map[string][]float64
-	frameKeyframes      map[string][]float64
-	frameKeyframeFrames map[string][]float64
-	keyframeFrameTimes  map[string][]float64
-	frameTimeCalls      map[string]*videoFrameTimeCall
+	mediaCacheEpoch    uint64
+	audioPCM           map[string]audioPCMRange
+	spectrumMagnitudes map[string]AudioSpectrumResult
+	audioFormatProbe   func(source string) (audioStreamFormat, error)
+	audioFormats       map[string]audioStreamFormatCacheEntry
+	audioFormatCalls   map[string]*audioStreamFormatCall
+	frameTimings       map[string]cachedVideoFrameTimings
+	frameTimeCalls     map[videoFrameTimeCallKey]*videoFrameTimeCall
 }
 
 // SetInpaintEngine attaches the local provider used for LaMa erase-then-burn exports.

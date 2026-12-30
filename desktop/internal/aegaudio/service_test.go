@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,7 +48,9 @@ func TestSaveAudioClipWritesContinuousWAVWithNativeSampleRangeAndClampsAtEOF(t *
 	assertSyntheticSample(t, rangeWAV.samples[gapSample-start], gapSample)
 	assertSyntheticSample(t, rangeWAV.samples[len(rangeWAV.samples)-1], end-1)
 
-	if err := saveTestAudioClip(t, service, "synthetic-source", filepath.Join(root, "past-eof.wav"), 1900, 3000); err != nil {
+	// The requested span would exceed RIFF if filled, but only the actual
+	// samples through EOF are written.
+	if err := saveTestAudioClip(t, service, "synthetic-source", filepath.Join(root, "past-eof.wav"), 1900, 50_000_000); err != nil {
 		t.Fatal(err)
 	}
 	boundaryWAV := readPCM16WAV(t, filepath.Join(root, "past-eof.wav"))
@@ -233,11 +236,14 @@ func TestNormalizeAudioMatchesNativeLowRateSampleDoubling(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	normalizedPath, count, err := normalizeAudio(raw, audioFormat{sampleRate: 16000, channels: 1})
+	normalizedPath, err := normalizeAudio(raw, 3, audioFormat{sampleRate: 8000, channels: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(normalizedPath)
+	files, err := os.ReadDir(filepath.Dir(raw))
+	if err != nil || len(files) != 1 || filepath.Join(filepath.Dir(raw), files[0].Name()) != normalizedPath {
+		t.Fatalf("workspace after two doubling stages = %v, %v, final PCM %q", files, err, normalizedPath)
+	}
 	data, err := os.ReadFile(normalizedPath)
 	if err != nil {
 		t.Fatal(err)
@@ -246,14 +252,84 @@ func TestNormalizeAudioMatchesNativeLowRateSampleDoubling(t *testing.T) {
 	for index := range got {
 		got[index] = int16(binary.LittleEndian.Uint16(data[index*2:]))
 	}
-	want := []int16{100, 150, 200, 250, 300, 150}
-	if count != int64(len(want)) || len(got) != len(want) {
-		t.Fatalf("normalized sample count = %d (%d decoded), want %d", count, len(got), len(want))
+	want := []int16{100, 125, 150, 175, 200, 225, 250, 275, 300, 225, 150, 75}
+	if len(got) != len(want) {
+		t.Fatalf("normalized sample count = %d, want %d", len(got), len(want))
 	}
 	for index := range want {
 		if got[index] != want[index] {
 			t.Fatalf("normalized sample %d = %d, want %d", index, got[index], want[index])
 		}
+	}
+}
+
+func TestSaveAudioClipReclaimsWorkspaceOnSuccessAndDestinationFailure(t *testing.T) {
+	root := t.TempDir()
+	testsupport.UseMediaTools(t, root)
+	temporaryRoot := t.TempDir()
+	t.Setenv("TMP", temporaryRoot)
+	t.Setenv("TEMP", temporaryRoot)
+	t.Setenv("TMPDIR", temporaryRoot)
+	source := filepath.Join(root, "low-rate.wav")
+	writeSyntheticStereoWAV(t, source, 8000, 1600)
+	service := newAudioClipTestService(root, func(string) (Source, error) {
+		return Source{Path: source}, nil
+	})
+	out := filepath.Join(root, "out.wav")
+	if err := saveTestAudioClip(t, service, "audio", out, 0, 100); err != nil {
+		t.Fatal(err)
+	}
+	if clip := readPCM16WAV(t, out); len(clip.samples) != 3200 || clip.sampleRate != 32000 || clip.channels != 1 {
+		t.Fatalf("unexpected exported WAV: %d samples, %d Hz, %d channels", len(clip.samples), clip.sampleRate, clip.channels)
+	}
+	if files, err := os.ReadDir(temporaryRoot); err != nil || len(files) != 0 {
+		t.Fatalf("workspace remaining after export = %v, %v", files, err)
+	}
+	blocked := filepath.Join(root, "directory.wav")
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveTestAudioClip(t, service, "audio", blocked, 0, 100); err == nil || !strings.Contains(err.Error(), "替换 WAV 文件失败") {
+		t.Fatalf("export over existing directory = %v", err)
+	}
+	if files, err := os.ReadDir(temporaryRoot); err != nil || len(files) != 0 {
+		t.Fatalf("workspace remaining after failed export = %v, %v", files, err)
+	}
+	if files, err := filepath.Glob(filepath.Join(root, ".aeg-audio-*.part")); err != nil || len(files) != 0 {
+		t.Fatalf("WAV staging files after failed export = %v, %v", files, err)
+	}
+}
+
+func TestAudioClipSizeBoundaries(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		frames        int64
+		bytesPerFrame int64
+	}{
+		{"64 channel alignment", math.MaxInt64 / 128, 128},
+		{"mono after two doublings", math.MaxInt64 / 8, 8},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if size, err := pcmByteSize(tt.frames, tt.bytesPerFrame); err != nil || size != math.MaxInt64-(tt.bytesPerFrame-1) {
+				t.Fatalf("PCM size = %d, %v", size, err)
+			}
+			if _, err := pcmByteSize(tt.frames+1, tt.bytesPerFrame); err == nil {
+				t.Fatal("overflowing PCM size accepted")
+			}
+		})
+	}
+	const maxWAVSamples = 2147483629
+	if size, err := wavDataSize(10, 10+maxWAVSamples); err != nil || size != 4294967258 {
+		t.Fatalf("largest RIFF PCM chunk = %d, %v", size, err)
+	}
+	if _, err := wavDataSize(10, 11+maxWAVSamples); err == nil {
+		t.Fatal("unrepresentable RIFF size accepted")
+	}
+	if _, err := wavDataSize(math.MaxInt64/2+1, math.MaxInt64/2+1); err == nil {
+		t.Fatal("overflowing PCM seek offset accepted")
+	}
+	if _, err := sourceEndSample(1, math.MinInt64); err == nil {
+		t.Fatal("overflowing negative source delay accepted")
 	}
 }
 

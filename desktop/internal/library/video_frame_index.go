@@ -135,7 +135,7 @@ func (s *Service) readVideoFrameCache(id string, identity videoFrameSourceIdenti
 	return cached.timings(), true
 }
 
-func (s *Service) writeVideoFrameCache(id string, identity videoFrameSourceIdentity, timings videoFrameTimings) error {
+func (s *Service) writeVideoFrameCache(id string, identity videoFrameSourceIdentity, timings videoFrameTimings, revision uint64) error {
 	if err := validateVideoFrameTimings(timings); err != nil {
 		return err
 	}
@@ -149,13 +149,16 @@ func (s *Service) writeVideoFrameCache(id string, identity videoFrameSourceIdent
 	}
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
-	directory := filepath.Dir(s.frameIndexPath(id, identity))
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return err
-	}
 	currentSource, err := s.videoFrameSource(id)
 	if err != nil || currentSource.key != identity.key {
 		return errVideoFrameSourceChanged
+	}
+	if revision != s.mediaCacheEpoch {
+		return nil
+	}
+	directory := filepath.Dir(s.frameIndexPath(id, identity))
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
 	}
 	temporary, err := os.CreateTemp(directory, ".frame-index-*.part")
 	if err != nil {

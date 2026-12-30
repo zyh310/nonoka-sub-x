@@ -85,6 +85,9 @@ func (s *Service) Remove(id string, deleteDocument bool) error {
 		return err
 	}
 	s.mu.Unlock()
+	s.cacheMu.Lock()
+	s.evictMediaDerivedCachesLocked(func(mediaID string) bool { return mediaID == id })
+	s.cacheMu.Unlock()
 	_ = os.Remove(s.thumbnailPath(id))
 	s.removeErasedFiles(id, "")
 	if err := s.removeCachedMedia(id); err != nil {
@@ -227,7 +230,7 @@ func (s *Service) relink(id, path, erasedFrom string) (Entry, error) {
 			}
 		}
 		if sourceChanged {
-			s.invalidateMediaDerivedCachesLocked(id)
+			s.evictMediaDerivedCachesLocked(func(mediaID string) bool { return mediaID == id })
 		}
 		s.entries[index].SourcePath = absolute
 		s.entries[index].Size = stat.Size()

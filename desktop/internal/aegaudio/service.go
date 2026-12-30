@@ -120,29 +120,47 @@ func (s *Service) saveAudioClip(mediaID, destination string, startMS, endMS int6
 	if err := s.decodeAudio(source.Path, format, decodeEndSample, rawPath); err != nil {
 		return err
 	}
-	alignedPath, err := alignAudioToTimeline(rawPath, format, timelineEndSample)
+	info, err := os.Stat(rawPath)
 	if err != nil {
-		return fmt.Errorf("对齐源音频时间失败：%w", err)
+		return fmt.Errorf("读取解码音频大小失败：%w", err)
 	}
-	if alignedPath != rawPath {
-		defer os.Remove(alignedPath)
+	frameBytes := int64(format.channels * 2)
+	if info.Size()%frameBytes != 0 {
+		return errors.New("解码音频包含不完整样本帧")
 	}
-	normalizedPath, sampleCount, err := normalizeAudio(alignedPath, format)
+	alignment := planAudioAlignment(info.Size()/frameBytes, timelineEndSample, format.delaySamples)
+	frames := alignment.silenceFrames + alignment.sourceFrames
+	if _, err := pcmByteSize(frames, frameBytes); err != nil {
+		return err
+	}
+	// Check the largest doubled PCM before multiplying its frame count. Use the
+	// decoded length so short sources still clamp at EOF, even for long requests.
+	bytesPerSourceFrame := int64(outputRate/format.sampleRate) * 2
+	normalizedBytes, err := pcmByteSize(frames, bytesPerSourceFrame)
+	if err != nil {
+		return err
+	}
+	sampleCount := normalizedBytes / 2
+	startSample = min(startSample, sampleCount)
+	endSample = min(max(startSample, endSample), sampleCount)
+	dataSize, err := wavDataSize(startSample, endSample)
+	if err != nil {
+		return err
+	}
+
+	if format.delaySamples != 0 {
+		alignedPath := filepath.Join(workspace, "aligned.s16le")
+		if err := alignAudioToTimeline(rawPath, alignedPath, alignment, frameBytes); err != nil {
+			return fmt.Errorf("对齐源音频时间失败：%w", err)
+		}
+		_ = os.Remove(rawPath)
+		rawPath = alignedPath
+	}
+	normalizedPath, err := normalizeAudio(rawPath, frames, format)
 	if err != nil {
 		return fmt.Errorf("规范化音频样本失败：%w", err)
 	}
-	defer os.Remove(normalizedPath)
-
-	if startSample > sampleCount {
-		startSample = sampleCount
-	}
-	if endSample < startSample {
-		endSample = startSample
-	}
-	if endSample > sampleCount {
-		endSample = sampleCount
-	}
-	return writeWAV(destination, normalizedPath, outputRate, startSample, endSample)
+	return writeWAV(destination, normalizedPath, outputRate, startSample, dataSize)
 }
 
 func (s *Service) probeAudioFormat(source string) (audioFormat, error) {
@@ -273,84 +291,64 @@ func sourceEndSample(timelineEndSample, delaySamples int64) (int64, error) {
 	return timelineEndSample - delaySamples, nil
 }
 
-func alignAudioToTimeline(rawPath string, format audioFormat, timelineEndSample int64) (string, error) {
-	if format.delaySamples == 0 {
-		return rawPath, nil
+type audioAlignment struct {
+	silenceFrames int64
+	sourceStart   int64
+	sourceFrames  int64
+}
+
+func planAudioAlignment(decodedFrames, timelineEnd, delay int64) audioAlignment {
+	if delay == 0 {
+		return audioAlignment{sourceFrames: decodedFrames}
 	}
-	info, err := os.Stat(rawPath)
+	if delay > 0 {
+		silence := min(delay, timelineEnd)
+		return audioAlignment{silenceFrames: silence, sourceFrames: min(decodedFrames, timelineEnd-silence)}
+	}
+	// Cap the skipped prefix at EOF before negating the delay (which may be MinInt64).
+	start := -max(delay, -decodedFrames)
+	return audioAlignment{sourceStart: start, sourceFrames: min(decodedFrames-start, timelineEnd)}
+}
+
+func pcmByteSize(frames, frameBytes int64) (int64, error) {
+	if frames > math.MaxInt64/frameBytes {
+		return 0, errors.New("音频 PCM 大小超出可保存范围")
+	}
+	return frames * frameBytes, nil
+}
+
+func alignAudioToTimeline(rawPath, alignedPath string, alignment audioAlignment, frameBytes int64) error {
+	temporary, err := os.Create(alignedPath)
 	if err != nil {
-		return "", err
+		return err
 	}
-	frameBytes := int64(format.channels * 2)
-	if info.Size()%frameBytes != 0 {
-		return "", errors.New("解码音频包含不完整样本帧")
-	}
-	decodedFrames := info.Size() / frameBytes
-	var silenceFrames, sourceStart, sourceFrames int64
-	if format.delaySamples > 0 {
-		silenceFrames = min(format.delaySamples, timelineEndSample)
-		sourceFrames = min(decodedFrames, timelineEndSample-silenceFrames)
-	} else {
-		if format.delaySamples == math.MinInt64 {
-			return "", errors.New("音频延迟超出可处理范围")
-		}
-		sourceStart = -format.delaySamples
-		if decodedFrames > sourceStart {
-			sourceFrames = min(decodedFrames-sourceStart, timelineEndSample)
-		}
-	}
-	temporary, err := os.CreateTemp("", "aeg-audio-aligned-*.s16le")
-	if err != nil {
-		return "", err
-	}
-	path := temporary.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			os.Remove(path)
-		}
-	}()
+	defer temporary.Close()
 	zeros := make([]byte, 64*1024)
-	remainingSilenceBytes := silenceFrames * frameBytes
+	remainingSilenceBytes := alignment.silenceFrames * frameBytes
 	for remainingSilenceBytes > 0 {
 		count := min(int64(len(zeros)), remainingSilenceBytes)
 		if _, err := temporary.Write(zeros[:count]); err != nil {
-			temporary.Close()
-			return "", err
+			return err
 		}
 		remainingSilenceBytes -= count
 	}
-	if sourceFrames > 0 {
+	if alignment.sourceFrames > 0 {
 		input, err := os.Open(rawPath)
 		if err != nil {
-			temporary.Close()
-			return "", err
+			return err
 		}
-		if _, err := input.Seek(sourceStart*frameBytes, io.SeekStart); err != nil {
-			input.Close()
-			temporary.Close()
-			return "", err
+		defer input.Close()
+		if _, err := input.Seek(alignment.sourceStart*frameBytes, io.SeekStart); err != nil {
+			return err
 		}
-		_, copyErr := io.CopyN(temporary, input, sourceFrames*frameBytes)
-		closeInputErr := input.Close()
-		if copyErr != nil {
-			temporary.Close()
-			return "", copyErr
-		}
-		if closeInputErr != nil {
-			temporary.Close()
-			return "", closeInputErr
+		if _, err := io.CopyN(temporary, input, alignment.sourceFrames*frameBytes); err != nil {
+			return err
 		}
 	}
 	if err := temporary.Sync(); err != nil {
-		temporary.Close()
-		return "", err
+		return err
 	}
-	if err := temporary.Close(); err != nil {
-		return "", err
-	}
-	ok = true
-	return path, nil
+	return temporary.Close()
 }
 
 func (s *Service) decodeAudio(source string, format audioFormat, endSample int64, destination string) error {
@@ -389,55 +387,30 @@ func (s *Service) decodeAudio(source string, format audioFormat, endSample int64
 	return nil
 }
 
-func normalizeAudio(rawPath string, format audioFormat) (string, int64, error) {
-	info, err := os.Stat(rawPath)
-	if err != nil {
-		return "", 0, err
+// All paths belong to the export workspace. Release each stage as soon as
+// its successor succeeds, leaving the caller's workspace cleanup as fallback.
+func normalizeAudio(rawPath string, frames int64, format audioFormat) (string, error) {
+	workspace := filepath.Dir(rawPath)
+	current := rawPath
+	if format.channels > 1 {
+		mono := filepath.Join(workspace, "mono.s16le")
+		if err := downmixToMono(current, mono, frames, format.channels); err != nil {
+			return "", err
+		}
+		_ = os.Remove(current)
+		current = mono
 	}
-	frameBytes := int64(format.channels * 2)
-	if info.Size()%frameBytes != 0 {
-		return "", 0, errors.New("解码音频包含不完整样本帧")
-	}
-	frames := info.Size() / frameBytes
-	mono, err := createTemporaryPCM("aeg-audio-mono-*")
-	if err != nil {
-		return "", 0, err
-	}
-	if err := downmixToMono(rawPath, mono, frames, format.channels); err != nil {
-		os.Remove(mono)
-		return "", 0, err
-	}
-	current := mono
 	for format.sampleRate < 32000 {
-		doubled, err := createTemporaryPCM("aeg-audio-double-*")
-		if err != nil {
-			os.Remove(current)
-			return "", 0, err
-		}
+		doubled := filepath.Join(workspace, fmt.Sprintf("double-%d.s16le", format.sampleRate*2))
 		if err := doubleSamples(current, doubled, frames); err != nil {
-			os.Remove(current)
-			os.Remove(doubled)
-			return "", 0, err
+			return "", err
 		}
-		os.Remove(current)
+		_ = os.Remove(current)
 		current = doubled
 		frames *= 2
 		format.sampleRate *= 2
 	}
-	return current, frames, nil
-}
-
-func createTemporaryPCM(pattern string) (string, error) {
-	file, err := os.CreateTemp("", pattern)
-	if err != nil {
-		return "", err
-	}
-	name := file.Name()
-	if err := file.Close(); err != nil {
-		os.Remove(name)
-		return "", err
-	}
-	return name, nil
+	return current, nil
 }
 
 func downmixToMono(source, destination string, frames int64, channels int) error {
@@ -538,11 +511,17 @@ func sampleIndex(milliseconds int64, sampleRate int) (int64, error) {
 	return (milliseconds*rate + 999) / 1000, nil
 }
 
-func writeWAV(destination, pcmPath string, sampleRate int, startSample, endSample int64) error {
-	dataSize := (endSample - startSample) * 2
-	if dataSize < 0 || dataSize > math.MaxUint32-36 {
-		return errors.New("WAV 剪辑超过 RIFF 文件大小上限")
+func wavDataSize(startSample, endSample int64) (int64, error) {
+	if startSample < 0 || endSample < startSample || endSample > math.MaxInt64/2 {
+		return 0, errors.New("音频剪辑时间超出可保存范围")
 	}
+	if endSample-startSample > (math.MaxUint32-36)/2 {
+		return 0, errors.New("WAV 剪辑超过 RIFF 文件大小上限")
+	}
+	return (endSample - startSample) * 2, nil
+}
+
+func writeWAV(destination, pcmPath string, sampleRate int, startSample, dataSize int64) error {
 	pcm, err := os.Open(pcmPath)
 	if err != nil {
 		return fmt.Errorf("打开规范化音频失败：%w", err)

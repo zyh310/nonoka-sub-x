@@ -303,6 +303,72 @@ func TestAudioStreamFormatFailureCanBeRetriedThroughPublicSpectrum(t *testing.T)
 	}
 }
 
+func TestMediaCleanupEvictsDerivedAudioAndPreservesActiveCache(t *testing.T) {
+	root := t.TempDir()
+	data := filepath.Join(root, "library")
+	testsupport.UseMediaTools(t, data)
+	tools := fixtureTools{metadata: Metadata{Duration: 3, HasAudio: true}}
+	service, err := newServiceWithTools(data, tools, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []Entry
+	for _, rate := range []int{22050, 48000} {
+		source := filepath.Join(root, strconv.Itoa(rate)+".m4a")
+		writeAudioSpectrumTestFixture(t, root, source, rate)
+		entries = append(entries, service.Import([]string{source}).Added[0])
+	}
+	active, idle := entries[0], entries[1]
+	for _, entry := range entries {
+		if _, err := service.CacheMedia(entry.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.AudioSpectrum(entry.ID, .25, .5, 1, 1024); err != nil {
+			t.Fatal(err)
+		}
+	}
+	audioCached := func(entry Entry, source string) bool {
+		identity := audioSourceCacheIdentity(entry, source)
+		_, hasSpectrum := service.spectrumMagnitudes[audioSpectrumCacheKey(entry.ID, identity, .25, .5, 1, 1024)]
+		_, hasFormat := service.audioFormats[source]
+		return hasSpectrum && hasFormat
+	}
+	activeCopy, idleCopy := service.cachedPath(active.ID), service.cachedPath(idle.ID)
+	if len(service.audioPCM) != 2 || !audioCached(active, activeCopy) || !audioCached(idle, idleCopy) {
+		t.Fatal("public spectrum requests did not warm both media caches")
+	}
+	if err := service.SetActiveMedia(active.ID); err != nil {
+		t.Fatal(err)
+	}
+	status, err := service.ClearVideoCache()
+	if err != nil || status.Files != 1 || len(service.audioPCM) != 1 || len(service.spectrumMagnitudes) != 1 ||
+		len(service.audioFormats) != 1 || !audioCached(active, activeCopy) {
+		t.Fatalf("cache clear = %#v, %v, PCM=%d, spectrum=%d, formats=%d", status, err,
+			len(service.audioPCM), len(service.spectrumMagnitudes), len(service.audioFormats))
+	}
+	if _, err := service.AudioSpectrum(idle.ID, .25, .5, 1, 1024); err != nil || !audioCached(idle, idle.SourcePath) {
+		t.Fatalf("idle media did not rebuild audio cache using the original source: %v", err)
+	}
+	if err := service.SetActiveMedia(""); err != nil {
+		t.Fatal(err)
+	}
+	// Reach the existing disk LRU with a tiny fixture. Its old path can still
+	// be in the format cache when the user later removes the library entry.
+	service.cacheConfig.LimitGB = float64(1) / float64(bytesPerGB)
+	if err := service.convergeCache(); err != nil || service.cachedPath(active.ID) != "" {
+		t.Fatalf("working copy still present after LRU: %v", err)
+	}
+	if err := service.Remove(active.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(service.audioPCM) != 1 || len(service.spectrumMagnitudes) != 1 || len(service.audioFormats) != 1 || !audioCached(idle, idle.SourcePath) {
+		t.Fatal("media deletion retained the removed media's audio cache or discarded the other media's cache")
+	}
+	if _, err := os.Stat(active.SourcePath); err != nil {
+		t.Fatalf("media deletion changed original source: %v", err)
+	}
+}
+
 func TestAudioRenderInputSeekPreservesAACSampleTimingAndAegFFT(t *testing.T) {
 
 	const inputRate = 22050

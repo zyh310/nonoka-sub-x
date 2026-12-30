@@ -42,6 +42,7 @@ func (s *Service) videoFrameTimings(id string) (videoFrameTimings, error) {
 	if !validID(id) {
 		return videoFrameTimings{}, errors.New("媒体标识无效")
 	}
+	cacheRevision := s.mediaCacheRevision()
 	entry, err := s.entryByID(id)
 	if err != nil {
 		return videoFrameTimings{}, err
@@ -58,7 +59,7 @@ func (s *Service) videoFrameTimings(id string) (videoFrameTimings, error) {
 		return videoFrameTimings{}, errors.New("读取视频帧时间需要本地媒体")
 	}
 	cacheKey := identity.key
-	return s.videoFrameData(id, cacheKey, func(ctx context.Context, reportProgress func(phase string, done int64)) (videoFrameTimings, error) {
+	return s.videoFrameData(id, cacheKey, cacheRevision, func(ctx context.Context, reportProgress func(phase string, done int64)) (videoFrameTimings, error) {
 		if cached, ok := s.readVideoFrameCache(id, identity); ok {
 			currentSource, err := s.videoFrameSource(id)
 			if err != nil || currentSource.key != identity.key {
@@ -87,7 +88,7 @@ func (s *Service) videoFrameTimings(id string) (videoFrameTimings, error) {
 		if err := validateVideoFrameTimings(timings); err != nil {
 			return videoFrameTimings{}, err
 		}
-		if err := s.writeVideoFrameCache(id, identity, timings); errors.Is(err, errVideoFrameSourceChanged) {
+		if err := s.writeVideoFrameCache(id, identity, timings, cacheRevision); errors.Is(err, errVideoFrameSourceChanged) {
 			return videoFrameTimings{}, err
 		}
 		return timings, nil
@@ -113,13 +114,11 @@ func (s *Service) CancelVideoFrameIndex(id string) error {
 // VideoKeyframeFrameTimes returns the presentation times of actual keyframes,
 // including the first frame. It shares VideoFrameTimes' versioned ffprobe cache.
 func (s *Service) VideoKeyframeFrameTimes(id string) ([]float64, error) {
-	if _, err := s.VideoFrameTimes(id); err != nil {
+	timings, err := s.videoFrameTimings(id)
+	if err != nil {
 		return nil, err
 	}
-	s.cacheMu.Lock()
-	keyframes := append([]float64{}, s.keyframeFrameTimes[id]...)
-	s.cacheMu.Unlock()
-	return keyframes, nil
+	return append([]float64{}, timings.keyframeFrameTimes...), nil
 }
 
 type videoFrameTimings struct {
@@ -144,9 +143,16 @@ type videoFrameTimeCall struct {
 	cancel  context.CancelFunc
 }
 
-// videoFrameData shares both completed results and an in-progress ffprobe scan
-// for the same source version. The caller's media ID is still populated on a
-// cache hit so VideoKeyframes works for multiple library entries for one file.
+type videoFrameTimeCallKey struct {
+	sourceVersion string
+	revision      uint64
+}
+
+type cachedVideoFrameTimings struct {
+	timings  videoFrameTimings
+	mediaIDs map[string]struct{}
+}
+
 func cloneVideoFrameTimings(timings videoFrameTimings) videoFrameTimings {
 	return videoFrameTimings{
 		frameTimes:           append([]float64(nil), timings.frameTimes...),
@@ -155,66 +161,50 @@ func cloneVideoFrameTimings(timings videoFrameTimings) videoFrameTimings {
 	}
 }
 
-// publishVideoTimingsForIDLocked gives each library entry its own copies of
-// the timing data shared by source-version cache entries.
-func (s *Service) publishVideoTimingsForIDLocked(id string, timings videoFrameTimings) {
-	if s.keyframes == nil {
-		s.keyframes = make(map[string][]float64)
+func (s *Service) cacheVideoTimingsLocked(id, cacheKey string, timings videoFrameTimings, revision uint64) {
+	if revision != s.mediaCacheEpoch {
+		return
 	}
-	if s.keyframeFrameTimes == nil {
-		s.keyframeFrameTimes = make(map[string][]float64)
+	if s.frameTimings == nil {
+		s.frameTimings = make(map[string]cachedVideoFrameTimings)
 	}
-	s.keyframes[id] = append([]float64(nil), timings.audioKeyframeMarkers...)
-	s.keyframeFrameTimes[id] = append([]float64(nil), timings.keyframeFrameTimes...)
+	cached, ok := s.frameTimings[cacheKey]
+	if !ok {
+		cached = cachedVideoFrameTimings{timings: cloneVideoFrameTimings(timings), mediaIDs: make(map[string]struct{})}
+		s.frameTimings[cacheKey] = cached
+	}
+	cached.mediaIDs[id] = struct{}{}
 }
 
-func (s *Service) cacheVideoTimingsLocked(cacheKey string, timings videoFrameTimings) {
-	if s.frameTimes == nil {
-		s.frameTimes = make(map[string][]float64)
-	}
-	if s.frameKeyframes == nil {
-		s.frameKeyframes = make(map[string][]float64)
-	}
-	if s.frameKeyframeFrames == nil {
-		s.frameKeyframeFrames = make(map[string][]float64)
-	}
-	s.frameTimes[cacheKey] = append([]float64(nil), timings.frameTimes...)
-	s.frameKeyframes[cacheKey] = append([]float64(nil), timings.audioKeyframeMarkers...)
-	s.frameKeyframeFrames[cacheKey] = append([]float64(nil), timings.keyframeFrameTimes...)
-}
-
-func (s *Service) videoFrameData(id, cacheKey string, load func(context.Context, func(string, int64)) (videoFrameTimings, error)) (videoFrameTimings, error) {
+// Share a scan by source version and keep its index while any retained media
+// entry uses it. A pre-clear scan may finish for its caller without republishing.
+func (s *Service) videoFrameData(id, cacheKey string, revision uint64, load func(context.Context, func(string, int64)) (videoFrameTimings, error)) (videoFrameTimings, error) {
 	s.cacheMu.Lock()
-	if cached, ok := s.frameTimes[cacheKey]; ok {
-		if markers, found := s.frameKeyframes[cacheKey]; found {
-			timings := videoFrameTimings{
-				frameTimes: cached, audioKeyframeMarkers: markers,
-				keyframeFrameTimes: s.frameKeyframeFrames[cacheKey],
-			}
-			s.publishVideoTimingsForIDLocked(id, timings)
-			result := cloneVideoFrameTimings(timings)
-			s.cacheMu.Unlock()
-			return result, nil
-		}
+	if cached, ok := s.frameTimings[cacheKey]; ok {
+		s.cacheVideoTimingsLocked(id, cacheKey, cached.timings, revision)
+		result := cloneVideoFrameTimings(cached.timings)
+		s.cacheMu.Unlock()
+		return result, nil
 	}
 	if s.frameTimeCalls == nil {
-		s.frameTimeCalls = make(map[string]*videoFrameTimeCall)
+		s.frameTimeCalls = make(map[videoFrameTimeCallKey]*videoFrameTimeCall)
 	}
-	if call, found := s.frameTimeCalls[cacheKey]; found {
+	callKey := videoFrameTimeCallKey{sourceVersion: cacheKey, revision: revision}
+	if call := s.frameTimeCalls[callKey]; call != nil {
 		s.cacheMu.Unlock()
 		<-call.done
 		if call.err != nil {
 			return videoFrameTimings{}, call.err
 		}
 		s.cacheMu.Lock()
-		s.publishVideoTimingsForIDLocked(id, call.timings)
+		s.cacheVideoTimingsLocked(id, cacheKey, call.timings, revision)
 		timings := cloneVideoFrameTimings(call.timings)
 		s.cacheMu.Unlock()
 		return timings, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	call := &videoFrameTimeCall{done: make(chan struct{}), id: id, cancel: cancel}
-	s.frameTimeCalls[cacheKey] = call
+	s.frameTimeCalls[callKey] = call
 	s.cacheMu.Unlock()
 
 	timings, err := load(ctx, func(phase string, done int64) {
@@ -223,14 +213,11 @@ func (s *Service) videoFrameData(id, cacheKey string, load func(context.Context,
 	cancel()
 	s.cacheMu.Lock()
 	if err == nil {
-		s.cacheVideoTimingsLocked(cacheKey, timings)
-		s.publishVideoTimingsForIDLocked(id, timings)
+		s.cacheVideoTimingsLocked(id, cacheKey, timings, revision)
 	}
 	call.timings = cloneVideoFrameTimings(timings)
 	call.err = err
-	if s.frameTimeCalls[cacheKey] == call {
-		delete(s.frameTimeCalls, cacheKey)
-	}
+	delete(s.frameTimeCalls, callKey)
 	close(call.done)
 	s.cacheMu.Unlock()
 	if err != nil {

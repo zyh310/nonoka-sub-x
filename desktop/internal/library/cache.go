@@ -200,6 +200,7 @@ func (s *Service) ClearVideoCache() (CacheStatus, error) {
 	for _, id := range builds {
 		s.cancelProxy(id)
 	}
+	s.evictMediaDerivedCachesLocked(func(id string) bool { return id != active })
 	status := s.cacheStatusLocked()
 	s.cacheMu.Unlock()
 	s.emitChanged()
@@ -338,21 +339,43 @@ func removeQuarantinedFiles(files []quarantinedFile) error {
 	return result
 }
 
-func (s *Service) invalidateMediaDerivedCachesLocked(id string) {
-	s.audioCacheEpoch++
-	prefix := id + "|"
+func (s *Service) evictMediaDerivedCachesLocked(evict func(id string) bool) {
+	s.mediaCacheEpoch++
 	for key := range s.audioPCM {
-		if strings.HasPrefix(key, prefix) {
+		if id, _, _ := strings.Cut(key, "|"); evict(id) {
 			delete(s.audioPCM, key)
 		}
 	}
 	for key := range s.spectrumMagnitudes {
-		if strings.HasPrefix(key, prefix) {
+		if id, _, _ := strings.Cut(key, "|"); evict(id) {
 			delete(s.spectrumMagnitudes, key)
 		}
 	}
-	delete(s.keyframes, id)
-	delete(s.keyframeFrameTimes, id)
+	for path, cached := range s.audioFormats {
+		if evictCacheOwners(cached.mediaIDs, evict) {
+			delete(s.audioFormats, path)
+		}
+	}
+	for key, cached := range s.frameTimings {
+		if evictCacheOwners(cached.mediaIDs, evict) {
+			delete(s.frameTimings, key)
+		}
+	}
+}
+
+func evictCacheOwners(mediaIDs map[string]struct{}, evict func(string) bool) bool {
+	for id := range mediaIDs {
+		if evict(id) {
+			delete(mediaIDs, id)
+		}
+	}
+	return len(mediaIDs) == 0
+}
+
+func (s *Service) mediaCacheRevision() uint64 {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	return s.mediaCacheEpoch
 }
 
 func (s *Service) cachedPath(id string) string {

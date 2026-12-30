@@ -112,23 +112,27 @@ type audioStreamFormat struct {
 type audioStreamFormatCacheEntry struct {
 	fileInfo os.FileInfo
 	format   audioStreamFormat
+	mediaIDs map[string]struct{}
 }
 
 type audioStreamFormatCall struct {
-	done   chan struct{}
-	format audioStreamFormat
-	err    error
+	done     chan struct{}
+	format   audioStreamFormat
+	err      error
+	revision uint64
+	mediaIDs map[string]struct{}
 }
 
 // 从缓存的单声道 S16 PCM 派生出屏幕宽度的带符号峰值和平均值包络；频谱也使用同一份
 // 数据。
 func (s *Service) AudioWaveform(id string, start, duration float64, columns int) (AudioWaveformResult, error) {
+	cacheRevision := s.mediaCacheRevision()
 	_, start, duration, err := s.normalizeAudioRange(id, start, duration, columns)
 	if err != nil {
 		return AudioWaveformResult{}, err
 	}
 	if duration <= maxAudioRenderChunkDuration {
-		pcm, err := s.renderPCMWithCache(id, start, duration, columns, true)
+		pcm, err := s.renderPCMWithCache(id, start, duration, columns, true, cacheRevision)
 		if err != nil {
 			return AudioWaveformResult{}, err
 		}
@@ -143,7 +147,7 @@ func (s *Service) AudioWaveform(id string, start, duration float64, columns int)
 	partialColumns := make([]bool, columns)
 	sampleRate := 0
 	for _, chunk := range planAudioRenderChunks(start, duration, columns) {
-		pcm, err := s.renderPCMWithCache(id, chunk.start, chunk.duration, chunk.columnCount, false)
+		pcm, err := s.renderPCMWithCache(id, chunk.start, chunk.duration, chunk.columnCount, false, cacheRevision)
 		if err != nil {
 			return AudioWaveformResult{}, err
 		}
@@ -174,7 +178,7 @@ func (s *Service) AudioSpectrum(id string, start, duration float64, columns, fft
 	if !validSpectrumFFTSize(fftSize) {
 		return AudioSpectrumResult{}, errors.New("频谱 FFT 大小无效")
 	}
-	cacheRevision := s.audioCacheRevision()
+	cacheRevision := s.mediaCacheRevision()
 	entry, start, duration, err := s.normalizeAudioRange(id, start, duration, columns)
 	if err != nil {
 		return AudioSpectrumResult{}, err
@@ -206,7 +210,7 @@ func (s *Service) AudioSpectrum(id string, start, duration float64, columns, fft
 			pixelStart := audioRenderColumnStart(start, duration, columns, column)
 			contextSeconds := float64(fftSize)/(2*32000) + 0.01
 			decodeStart, decodeEnd := spectrumContextRange(pixelStart, pixelStart, entry.Duration, contextSeconds)
-			pcm, err := s.renderPCMWithCache(id, decodeStart, decodeEnd-decodeStart, 1, false)
+			pcm, err := s.renderPCMWithCache(id, decodeStart, decodeEnd-decodeStart, 1, false, cacheRevision)
 			if err != nil {
 				return AudioSpectrumResult{}, err
 			}
@@ -220,7 +224,7 @@ func (s *Service) AudioSpectrum(id string, start, duration float64, columns, fft
 		decodeStart, decodeEnd := spectrumContextRange(
 			chunk.start, chunk.start+chunk.duration, entry.Duration, contextSeconds,
 		)
-		pcm, err := s.renderPCMWithCache(id, decodeStart, decodeEnd-decodeStart, chunk.columnCount, duration <= maxAudioRenderChunkDuration)
+		pcm, err := s.renderPCMWithCache(id, decodeStart, decodeEnd-decodeStart, chunk.columnCount, duration <= maxAudioRenderChunkDuration, cacheRevision)
 		if err != nil {
 			return AudioSpectrumResult{}, err
 		}
@@ -238,7 +242,7 @@ func (s *Service) AudioSpectrum(id string, start, duration float64, columns, fft
 	if s.audioCacheIdentityMatches(id, sourceIdentity) {
 		s.cacheMu.Lock()
 		defer s.cacheMu.Unlock()
-		if cacheRevision != s.audioCacheEpoch {
+		if cacheRevision != s.mediaCacheEpoch {
 			return result, nil
 		}
 		if s.spectrumMagnitudes == nil {
@@ -258,27 +262,18 @@ func (s *Service) AudioSpectrum(id string, start, duration float64, columns, fft
 // VideoKeyframes 返回固定版 Aeg 音频区使用的关键帧 Marker 位置，供绘制和拖动吸附共用。
 // 时间在完整帧时间表中按前帧与关键帧的中点量化；结果在本次服务生命周期内复用。
 func (s *Service) VideoKeyframes(id string) ([]float64, error) {
-	if !validID(id) {
-		return nil, errors.New("媒体标识无效")
-	}
-	if _, err := s.VideoFrameTimes(id); err != nil {
+	timings, err := s.videoFrameTimings(id)
+	if err != nil {
 		return nil, err
 	}
-	s.cacheMu.Lock()
-	frames := append([]float64{}, s.keyframes[id]...)
-	s.cacheMu.Unlock()
-	return frames, nil
+	return append([]float64{}, timings.audioKeyframeMarkers...), nil
 }
 
 func (s *Service) renderPCM(id string, start, duration float64, columns int) (audioPCMRange, error) {
-	return s.renderPCMWithCache(id, start, duration, columns, true)
+	return s.renderPCMWithCache(id, start, duration, columns, true, s.mediaCacheRevision())
 }
 
-func (s *Service) renderPCMWithCache(id string, start, duration float64, columns int, useCache bool) (audioPCMRange, error) {
-	var cacheRevision uint64
-	if useCache {
-		cacheRevision = s.audioCacheRevision()
-	}
+func (s *Service) renderPCMWithCache(id string, start, duration float64, columns int, useCache bool, cacheRevision uint64) (audioPCMRange, error) {
 	entry, start, duration, err := s.normalizeAudioRange(id, start, duration, columns)
 	if err != nil || duration > maxAudioRenderDuration {
 		return audioPCMRange{}, errors.New("音频渲染范围无效")
@@ -309,7 +304,7 @@ func (s *Service) renderPCMWithCache(id string, start, duration float64, columns
 			return cached, nil
 		}
 	}
-	stream, err := s.audioStreamFormat(source)
+	stream, err := s.audioStreamFormat(id, source, cacheRevision)
 	if err != nil {
 		return audioPCMRange{}, err
 	}
@@ -335,7 +330,7 @@ func (s *Service) renderPCMWithCache(id string, start, duration float64, columns
 	if useCache && s.audioCacheIdentityMatches(id, sourceIdentity) {
 		s.cacheMu.Lock()
 		defer s.cacheMu.Unlock()
-		if cacheRevision != s.audioCacheEpoch {
+		if cacheRevision != s.mediaCacheEpoch {
 			return pcm, nil
 		}
 		if s.audioPCM == nil {
@@ -371,14 +366,8 @@ func audioSourceCacheIdentity(entry Entry, source string) string {
 	return fmt.Sprintf("%s|%s|%.3f", source, fingerprint, entry.Duration)
 }
 
-func (s *Service) audioCacheRevision() uint64 {
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	return s.audioCacheEpoch
-}
-
 // Recheck the fingerprint without the cache lock. The revision check at
-// insertion covers a source relink between this recheck and the store.
+// insertion covers invalidation between this recheck and the store.
 func (s *Service) audioCacheIdentityMatches(id, sourceIdentity string) bool {
 	entry, err := s.entryByID(id)
 	if err != nil {
@@ -511,8 +500,8 @@ func spectrumRangeColumnValues(samples []int16, pcmStart float64, sampleRate int
 	return values
 }
 
-func (s *Service) audioStreamFormat(source string) (audioStreamFormat, error) {
-	return s.cachedAudioStreamFormat(source, func() (audioStreamFormat, error) {
+func (s *Service) audioStreamFormat(id, source string, cacheRevision uint64) (audioStreamFormat, error) {
+	return s.cachedAudioStreamFormat(id, source, cacheRevision, func() (audioStreamFormat, error) {
 		if s.audioFormatProbe != nil {
 			return s.audioFormatProbe(source)
 		}
@@ -534,7 +523,7 @@ func (s *Service) audioStreamFormat(source string) (audioStreamFormat, error) {
 	})
 }
 
-func (s *Service) cachedAudioStreamFormat(source string, probe func() (audioStreamFormat, error)) (audioStreamFormat, error) {
+func (s *Service) cachedAudioStreamFormat(id, source string, cacheRevision uint64, probe func() (audioStreamFormat, error)) (audioStreamFormat, error) {
 	absolutePath, err := filepath.Abs(source)
 	if err != nil {
 		return audioStreamFormat{}, fmt.Errorf("解析音频源路径：%w", err)
@@ -550,12 +539,16 @@ func (s *Service) cachedAudioStreamFormat(source string, probe func() (audioStre
 		s.cacheMu.Lock()
 		if cached, ok := s.audioFormats[absolutePath]; ok {
 			if sameAudioSourceIdentity(cached.fileInfo, fileInfo) {
+				if cacheRevision == s.mediaCacheEpoch {
+					cached.mediaIDs[id] = struct{}{}
+				}
 				s.cacheMu.Unlock()
 				return cached.format, nil
 			}
 			delete(s.audioFormats, absolutePath)
 		}
-		if call := s.audioFormatCalls[absolutePath]; call != nil {
+		if call := s.audioFormatCalls[absolutePath]; call != nil && call.revision == cacheRevision {
+			call.mediaIDs[id] = struct{}{}
 			s.cacheMu.Unlock()
 			<-call.done
 			return call.format, call.err
@@ -563,8 +556,10 @@ func (s *Service) cachedAudioStreamFormat(source string, probe func() (audioStre
 		if s.audioFormatCalls == nil {
 			s.audioFormatCalls = make(map[string]*audioStreamFormatCall)
 		}
-		call := &audioStreamFormatCall{done: make(chan struct{})}
-		s.audioFormatCalls[absolutePath] = call
+		call := &audioStreamFormatCall{done: make(chan struct{}), revision: cacheRevision, mediaIDs: map[string]struct{}{id: {}}}
+		if cacheRevision == s.mediaCacheEpoch {
+			s.audioFormatCalls[absolutePath] = call
+		}
 		s.cacheMu.Unlock()
 
 		format, probeErr := probe()
@@ -578,7 +573,7 @@ func (s *Service) cachedAudioStreamFormat(source string, probe func() (audioStre
 		s.cacheMu.Lock()
 		call.format = format
 		call.err = probeErr
-		if probeErr == nil {
+		if probeErr == nil && cacheRevision == s.mediaCacheEpoch {
 			if s.audioFormats == nil {
 				s.audioFormats = make(map[string]audioStreamFormatCacheEntry)
 			}
@@ -588,7 +583,7 @@ func (s *Service) cachedAudioStreamFormat(source string, probe func() (audioStre
 					break
 				}
 			}
-			s.audioFormats[absolutePath] = audioStreamFormatCacheEntry{fileInfo: currentInfo, format: format}
+			s.audioFormats[absolutePath] = audioStreamFormatCacheEntry{fileInfo: currentInfo, format: format, mediaIDs: call.mediaIDs}
 		}
 		if s.audioFormatCalls[absolutePath] == call {
 			delete(s.audioFormatCalls, absolutePath)

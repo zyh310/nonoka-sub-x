@@ -119,7 +119,7 @@ func TestVideoFrameDataCoalescesConcurrentSourceScans(t *testing.T) {
 		id := string(rune('a' + caller))
 		go func() {
 			ready.Done()
-			timings, err := service.videoFrameData(id, "same-source-version", load)
+			timings, err := service.videoFrameData(id, "same-source-version", service.mediaCacheRevision(), load)
 			matches := equalFloatSlicesWithin(timings.frameTimes, []float64{0, .04, .12}, 1e-9) &&
 				equalFloatSlicesWithin(timings.audioKeyframeMarkers, []float64{.02}, 1e-9) &&
 				equalFloatSlicesWithin(timings.keyframeFrameTimes, []float64{0, .12}, 1e-9)

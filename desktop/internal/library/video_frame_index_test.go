@@ -16,6 +16,7 @@ type fakeVideoFrameIndexer struct {
 	timings videoFrameTimings
 	started chan struct{}
 	block   bool
+	release <-chan struct{}
 	once    sync.Once
 	mutate  string
 }
@@ -36,7 +37,7 @@ func (indexer *fakeVideoFrameIndexer) Index(ctx context.Context, _ string,
 	reportProgress func(string, int64)) (videoFrameTimings, error) {
 	indexer.mu.Lock()
 	indexer.calls++
-	block, started, mutate := indexer.block, indexer.started, indexer.mutate
+	block, started, release, mutate := indexer.block, indexer.started, indexer.release, indexer.mutate
 	timings := cloneVideoFrameTimings(indexer.timings)
 	indexer.mu.Unlock()
 	if started != nil {
@@ -45,6 +46,13 @@ func (indexer *fakeVideoFrameIndexer) Index(ctx context.Context, _ string,
 	if block {
 		<-ctx.Done()
 		return videoFrameTimings{}, ctx.Err()
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return videoFrameTimings{}, ctx.Err()
+		}
 	}
 	if mutate != "" {
 		if err := os.WriteFile(mutate, []byte("changed while indexing"), 0o600); err != nil {
@@ -230,7 +238,8 @@ func TestVideoFrameIndexFastPathRequiresKnownH264MP4FrameCount(t *testing.T) {
 
 func TestVideoFrameCacheClearLeavesSharedCacheStatusUnchanged(t *testing.T) {
 	service, _, entry := newFrameIndexTestService(t)
-	service.frameIndexer = &fakeVideoFrameIndexer{timings: videoFrameTimings{frameTimes: []float64{0, .04}}}
+	indexer := &fakeVideoFrameIndexer{timings: videoFrameTimings{frameTimes: []float64{0, .04}}}
+	service.frameIndexer = indexer
 	if _, err := service.VideoFrameTimes(entry.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -247,5 +256,70 @@ func TestVideoFrameCacheClearLeavesSharedCacheStatusUnchanged(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(service.frameIndexDirectory(), entry.ID)); !os.IsNotExist(err) {
 		t.Fatalf("frame index directory after clear: %v", err)
+	}
+	if _, err := service.VideoFrameTimes(entry.ID); err != nil {
+		t.Fatal(err)
+	}
+	if indexer.calls != 2 {
+		t.Fatalf("frame index scans after clear and reopen = %d, want 2", indexer.calls)
+	}
+}
+
+func TestRemoveReleasesFrameIndexAfterItsLastMediaEntry(t *testing.T) {
+	service, _, first := newFrameIndexTestService(t)
+	otherSource := filepath.Join(t.TempDir(), "other.mp4")
+	if err := os.WriteFile(otherSource, []byte("other video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second := service.Import([]string{otherSource}).Added[0]
+	if _, err := service.Relink(second.ID, first.SourcePath); err != nil {
+		t.Fatal(err)
+	}
+	indexer := &fakeVideoFrameIndexer{timings: videoFrameTimings{frameTimes: []float64{0, .04}}}
+	service.frameIndexer = indexer
+	for _, id := range []string{first.ID, second.ID} {
+		if _, err := service.VideoFrameIndex(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := service.Remove(first.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(service.frameIndexDirectory(), first.ID)); !os.IsNotExist(err) {
+		t.Fatalf("deleted media's frame index directory: %v", err)
+	}
+	if _, err := service.VideoFrameIndex(second.ID); err != nil || indexer.calls != 1 {
+		t.Fatalf("shared index scans after removing first owner = %d, %v", indexer.calls, err)
+	}
+	if err := service.Remove(second.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(service.frameTimings) != 0 {
+		t.Fatal("unowned frame index remained in memory after deleting media")
+	}
+}
+
+func TestClearVideoCacheDoesNotReinstallInFlightFrameIndex(t *testing.T) {
+	service, _, entry := newFrameIndexTestService(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	service.frameIndexer = &fakeVideoFrameIndexer{
+		started: started, release: release, timings: videoFrameTimings{frameTimes: []float64{0, .04}},
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := service.VideoFrameIndex(entry.ID)
+		result <- err
+	}()
+	<-started
+	_, clearErr := service.ClearVideoCache()
+	close(release)
+	if err := <-result; err != nil || clearErr != nil {
+		t.Fatalf("frame index = %v, cache clear = %v", err, clearErr)
+	}
+	if len(service.frameTimings) != 0 {
+		t.Fatal("in-flight frame index republished into memory after cache clear")
+	}
+	if _, err := os.Stat(filepath.Join(service.frameIndexDirectory(), entry.ID)); !os.IsNotExist(err) {
+		t.Fatalf("in-flight index recreated the cleared directory: %v", err)
 	}
 }
