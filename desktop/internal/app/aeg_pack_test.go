@@ -100,6 +100,11 @@ func TestAegPackPublished(t *testing.T) {
 		t.Fatal(err)
 	}
 	renderer := aegsubtitles.NewService()
+	t.Cleanup(func() {
+		if err := aegsubtitles.CloseService(renderer); err != nil {
+			t.Error(err)
+		}
+	})
 	aegsubtitles.SetRendererResource(renderer, filepath.Join(p.root, "subtitle-renderer", "windows-amd64", "VSFilterMod.dll"))
 	aegsubtitles.SetResourceLoader(renderer, p.ensure)
 	if err := p.prepareEditor(renderer); err != nil {

@@ -14,7 +14,6 @@ import (
 	"math"
 	"os"
 	"runtime"
-	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -23,7 +22,9 @@ const vsFilterModSHA256 = "87a9c3c1ab7614eda22b8fb367840a87fd34c0c7fb92d7c4d3aa6
 const vsFilterModRendererName = "vsfiltermod_textsub"
 const csriFormatBGRX = 0x102
 
-var csriRendererMu sync.Mutex
+type rendererHost struct {
+	thread *csriThread
+}
 
 type csriFormat struct {
 	PixelFormat int32
@@ -39,6 +40,7 @@ type csriFrame struct {
 }
 
 type windowsAegSubtitleRenderer struct {
+	thread   *csriThread
 	dll      *syscall.DLL
 	openMem  *syscall.Proc
 	close    *syscall.Proc
@@ -49,7 +51,7 @@ type windowsAegSubtitleRenderer struct {
 	closed   bool
 }
 
-func openRenderer(dllPath, ass string) (subtitleRenderer, error) {
+func (h *rendererHost) open(dllPath, ass string) (subtitleRenderer, error) {
 	script, err := prepareASS(ass)
 	if err != nil {
 		return nil, err
@@ -57,6 +59,31 @@ func openRenderer(dllPath, ass string) (subtitleRenderer, error) {
 	if err := verifyAegVSFilterMod(dllPath); err != nil {
 		return nil, err
 	}
+	if h.thread == nil {
+		h.thread = acquireCSRIThread()
+	}
+	thread := h.thread
+	var renderer *windowsAegSubtitleRenderer
+	err = thread.call(func() error {
+		var loadErr error
+		renderer, loadErr = thread.open(dllPath, script)
+		return loadErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return renderer, nil
+}
+
+func (h *rendererHost) close() {
+	if h.thread != nil {
+		releaseCSRIThread()
+		h.thread = nil
+	}
+}
+
+// open runs on the CSRI thread, including DLL attach and failure cleanup.
+func (t *csriThread) open(dllPath string, script []byte) (*windowsAegSubtitleRenderer, error) {
 	dll, err := syscall.LoadDLL(dllPath)
 	if err != nil {
 		return nil, fmt.Errorf("加载固定 VSFilterMod DLL 失败：%w", err)
@@ -88,22 +115,19 @@ func openRenderer(dllPath, ass string) (subtitleRenderer, error) {
 	}
 
 	name := append([]byte(vsFilterModRendererName), 0)
-	csriRendererMu.Lock()
 	renderer, _, callErr := getRenderer.Call(uintptr(unsafe.Pointer(&name[0])), 0)
 	if renderer == 0 {
-		csriRendererMu.Unlock()
 		_ = dll.Release()
 		return nil, fmt.Errorf("VSFilterMod 未提供固定的 %s CSRI renderer：%w", vsFilterModRendererName, syscallError(callErr))
 	}
 	instance, _, openErr := openMem.Call(renderer, uintptr(unsafe.Pointer(&script[0])), uintptr(len(script)), 0)
 	runtime.KeepAlive(script)
-	csriRendererMu.Unlock()
 	if instance == 0 {
 		_ = dll.Release()
 		return nil, fmt.Errorf("VSFilterMod 无法打开 ASS 字幕：%w", syscallError(openErr))
 	}
 	return &windowsAegSubtitleRenderer{
-		dll: dll, openMem: openMem, close: closeProc,
+		thread: t, dll: dll, openMem: openMem, close: closeProc,
 		request: requestFmt, render: renderProc, renderer: renderer, instance: instance,
 	}, nil
 }
@@ -129,20 +153,20 @@ func (r *windowsAegSubtitleRenderer) SetTrack(ass string) error {
 	if err != nil {
 		return err
 	}
-	csriRendererMu.Lock()
-	defer csriRendererMu.Unlock()
-	if r.closed {
-		return errors.New("VSFilterMod 字幕渲染会话已关闭")
-	}
-	instance, _, openErr := r.openMem.Call(r.renderer, uintptr(unsafe.Pointer(&script[0])), uintptr(len(script)), 0)
-	runtime.KeepAlive(script)
-	if instance == 0 {
-		return fmt.Errorf("VSFilterMod 无法打开 ASS 字幕：%w", syscallError(openErr))
-	}
-	old := r.instance
-	r.instance = instance
-	_, _, _ = r.close.Call(old)
-	return nil
+	return r.thread.call(func() error {
+		if r.closed {
+			return errors.New("VSFilterMod 字幕渲染会话已关闭")
+		}
+		instance, _, openErr := r.openMem.Call(r.renderer, uintptr(unsafe.Pointer(&script[0])), uintptr(len(script)), 0)
+		runtime.KeepAlive(script)
+		if instance == 0 {
+			return fmt.Errorf("VSFilterMod 无法打开 ASS 字幕：%w", syscallError(openErr))
+		}
+		old := r.instance
+		r.instance = instance
+		_, _, _ = r.close.Call(old)
+		return nil
+	})
 }
 
 func (r *windowsAegSubtitleRenderer) RenderOverlayPNG(width, height int, seconds float64) ([]byte, error) {
@@ -211,8 +235,13 @@ func (r *windowsAegSubtitleRenderer) CompositeBGRX(width, height int, seconds fl
 }
 
 func (r *windowsAegSubtitleRenderer) renderBGRX(width, height int, seconds float64, backgrounds ...[]byte) error {
-	csriRendererMu.Lock()
-	defer csriRendererMu.Unlock()
+	return r.thread.call(func() error {
+		return r.drawBGRX(width, height, seconds, backgrounds)
+	})
+}
+
+// drawBGRX keeps format negotiation and all background draws in one work item.
+func (r *windowsAegSubtitleRenderer) drawBGRX(width, height int, seconds float64, backgrounds [][]byte) error {
 	if r.closed || r.instance == 0 {
 		return errors.New("VSFilterMod 字幕渲染会话已关闭")
 	}
@@ -228,7 +257,8 @@ func (r *windowsAegSubtitleRenderer) renderBGRX(width, height int, seconds float
 			Planes:      [4]*byte{&pixels[0]},
 			Strides:     [4]int64{int64(width) * 4},
 		}
-		// CSRI renders synchronously into a caller-owned buffer.
+		// In r5.2.6, csri_render uses the planes only through a local
+		// SubPicDesc during Render. The instance retains no Go pointer.
 		_, _, _ = r.render.Call(r.instance, uintptr(unsafe.Pointer(&frame)), uintptr(math.Float64bits(seconds+1e-9)))
 		runtime.KeepAlive(pixels)
 	}
@@ -236,20 +266,20 @@ func (r *windowsAegSubtitleRenderer) renderBGRX(width, height int, seconds float
 }
 
 func (r *windowsAegSubtitleRenderer) Close() error {
-	csriRendererMu.Lock()
-	defer csriRendererMu.Unlock()
-	if r.closed {
+	return r.thread.call(func() error {
+		if r.closed {
+			return nil
+		}
+		r.closed = true
+		if r.instance != 0 {
+			_, _, _ = r.close.Call(r.instance)
+			r.instance = 0
+		}
+		if err := r.dll.Release(); err != nil {
+			return fmt.Errorf("关闭 VSFilterMod DLL 失败：%w", err)
+		}
 		return nil
-	}
-	r.closed = true
-	if r.instance != 0 {
-		_, _, _ = r.close.Call(r.instance)
-		r.instance = 0
-	}
-	if err := r.dll.Release(); err != nil {
-		return fmt.Errorf("关闭 VSFilterMod DLL 失败：%w", err)
-	}
-	return nil
+	})
 }
 
 func syscallError(err error) error {

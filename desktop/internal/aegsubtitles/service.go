@@ -28,9 +28,17 @@ type subtitleRenderer interface {
 // public composite method while encoding video frames.
 type Service struct {
 	ensureResources func() error
-	mu              sync.Mutex
-	dllPath         string
-	sessions        map[string]subtitleRenderer
+
+	// Coordinate native opens with shutdown. Existing sessions can still be
+	// looked up while an open verifies the DLL or waits for CSRI.
+	openMu  sync.Mutex
+	dllPath string
+	closed  bool
+	host    rendererHost
+
+	mu       sync.Mutex
+	sessions map[string]subtitleRenderer
+	closing  sync.WaitGroup
 }
 
 func NewService() *Service {
@@ -40,9 +48,9 @@ func NewService() *Service {
 // SetRendererResource injects the packaged fixed DLL selected by the desktop
 // resource loader. The path does not select among backends.
 func SetRendererResource(service *Service, dllPath string) {
-	service.mu.Lock()
+	service.openMu.Lock()
 	service.dllPath = filepath.Clean(dllPath)
-	service.mu.Unlock()
+	service.openMu.Unlock()
 }
 
 // SetResourceLoader configures lazy preparation before the service is published.
@@ -54,12 +62,15 @@ func (s *Service) OpenRenderer(ass string) (string, error) {
 			return "", err
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	if s.closed {
+		return "", errors.New("字幕渲染服务已关闭")
+	}
 	if s.dllPath == "" {
 		return "", errors.New("固定 VSFilterMod 渲染器资源未配置")
 	}
-	renderer, err := openRenderer(s.dllPath, ass)
+	renderer, err := s.host.open(s.dllPath, ass)
 	if err != nil {
 		return "", err
 	}
@@ -68,7 +79,9 @@ func (s *Service) OpenRenderer(ass string) (string, error) {
 		_ = renderer.Close()
 		return "", fmt.Errorf("创建字幕渲染会话标识：%w", err)
 	}
+	s.mu.Lock()
 	s.sessions[id] = renderer
+	s.mu.Unlock()
 	return id, nil
 }
 
@@ -116,11 +129,13 @@ func (s *Service) CloseRenderer(id string) error {
 	renderer, ok := s.sessions[id]
 	if ok {
 		delete(s.sessions, id)
+		s.closing.Add(1)
 	}
 	s.mu.Unlock()
 	if !ok {
 		return nil
 	}
+	defer s.closing.Done()
 	return renderer.Close()
 }
 
@@ -129,6 +144,9 @@ func CloseService(service *Service) error {
 	if service == nil {
 		return nil
 	}
+	service.openMu.Lock()
+	defer service.openMu.Unlock()
+	service.closed = true
 	service.mu.Lock()
 	sessions := service.sessions
 	service.sessions = map[string]subtitleRenderer{}
@@ -139,6 +157,10 @@ func CloseService(service *Service) error {
 			failures = append(failures, err)
 		}
 	}
+	// A concurrent CloseRenderer can have removed its session before releasing
+	// the DLL. Keep the native thread alive until those releases finish too.
+	service.closing.Wait()
+	service.host.close()
 	return errors.Join(failures...)
 }
 

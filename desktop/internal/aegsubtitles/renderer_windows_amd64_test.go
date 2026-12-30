@@ -5,13 +5,19 @@ package aegsubtitles
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/png"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 const representativeAegRendererASS = "" +
@@ -25,7 +31,8 @@ const representativeAegRendererASS = "" +
 	"Dialogue: 1,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\an7\\pos(120,160)\\clip(100,140,520,260)\\c&H00A0FF&}Position and clip\n" +
 	"Dialogue: 2,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\an8\\pos(320,310)\\k40\\k40\\k40\\k40}Karaoke sample\n"
 
-func TestVSFilterModPublicPreviewAndBGRXCompositeUseSameFrame(t *testing.T) {
+func fixedTestDLL(t *testing.T) string {
+	t.Helper()
 	dllPath := os.Getenv("AEG_VSFILTERMOD_TEST_DLL")
 	if dllPath == "" {
 		dllPath = filepath.Join("..", "app", "bundled", "nonoka_x", "subtitle-renderer", "windows-amd64", "VSFilterMod.dll")
@@ -37,8 +44,229 @@ func TestVSFilterModPublicPreviewAndBGRXCompositeUseSameFrame(t *testing.T) {
 		t.Fatalf("fixed VSFilterMod fixture is unavailable: %v", err)
 	}
 	t.Logf("using fixed renderer DLL: %s", dllPath)
+	return dllPath
+}
+
+func newTestRendererService(t *testing.T, path string) *Service {
+	t.Helper()
 	service := NewService()
-	SetRendererResource(service, dllPath)
+	SetRendererResource(service, path)
+	t.Cleanup(func() {
+		if err := CloseService(service); err != nil {
+			t.Error(err)
+		}
+	})
+	return service
+}
+
+// Match Wails' ownership of the startup thread. Go parks that thread instead
+// of terminating it when a locked goroutine exits.
+func init() { runtime.LockOSThread() }
+
+func holdCSRIThread(thread *csriThread) func() {
+	release := make(chan struct{})
+	thread.calls <- func() { <-release }
+	return sync.OnceFunc(func() { close(release) })
+}
+
+func TestOpenRendererDoesNotBlockSessionLookup(t *testing.T) {
+	service := newTestRendererService(t, fixedTestDLL(t))
+	if _, err := service.OpenRenderer(representativeAegRendererASS); err != nil {
+		t.Fatal(err)
+	}
+	release := holdCSRIThread(service.host.thread)
+	opened := make(chan error, 1)
+	go func() {
+		_, err := service.OpenRenderer(representativeAegRendererASS)
+		opened <- err
+	}()
+	defer func() {
+		release()
+		if err := <-opened; err != nil {
+			t.Error(err)
+		}
+		if err := CloseService(service); err != nil {
+			t.Error(err)
+		}
+		if _, err := service.OpenRenderer(representativeAegRendererASS); err == nil {
+			t.Error("renderer opened after service shutdown")
+		}
+	}()
+
+	// Wait for OpenRenderer to hold its coordination lock while native work is paused.
+	deadline := time.Now().Add(5 * time.Second)
+	for service.openMu.TryLock() {
+		service.openMu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("renderer open did not start while the CSRI thread was held")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	lookup := make(chan error, 1)
+	go func() {
+		_, err := service.RenderOverlay("closed-preview", 640, 360, 0)
+		lookup <- err
+	}()
+	select {
+	case err := <-lookup:
+		if err == nil || err.Error() != "字幕渲染会话已关闭" {
+			t.Fatalf("preview lookup returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("preview session lookup waited for the pending native open")
+	}
+}
+
+func TestCloseServiceWaitsForDetachedRenderer(t *testing.T) {
+	service := newTestRendererService(t, fixedTestDLL(t))
+	id, err := service.OpenRenderer(representativeAegRendererASS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thread := service.host.thread
+	release := holdCSRIThread(thread)
+	defer release()
+
+	rendererClosed := make(chan error, 1)
+	go func() { rendererClosed <- service.CloseRenderer(id) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, present := service.rendererSession(id); !present {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session remained in the table while its native close was held")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	serviceClosed := make(chan error, 1)
+	go func() { serviceClosed <- CloseService(service) }()
+	deadline = time.Now().Add(5 * time.Second)
+	for service.openMu.TryLock() {
+		service.openMu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("service shutdown did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-thread.stop:
+		t.Fatal("native thread was stopped while an already detached renderer still needed it")
+	case err := <-serviceClosed:
+		t.Fatalf("service closed before the renderer was released: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	if err := <-rendererClosed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serviceClosed; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVSFilterModSharesNativeThreadThroughShutdown(t *testing.T) {
+	path, err := filepath.Abs(fixedTestDLL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := newTestRendererService(t, path)
+	second := newTestRendererService(t, path)
+	open := func(service *Service) string {
+		t.Helper()
+		id, err := service.OpenRenderer(representativeAegRendererASS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	const width, height = 640, 360
+	frame := make([]byte, width*height*4)
+	draw := func(service *Service, id string) []byte {
+		t.Helper()
+		pixels, err := service.CompositeBGRX(id, width, height, 2, frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(frame, pixels) {
+			t.Fatal("fixed DLL drew no subtitle pixels")
+		}
+		return pixels
+	}
+	firstID, secondID := open(first), open(second)
+	thread := first.host.thread
+	if second.host.thread != thread {
+		t.Fatal("VSFilterMod hosts did not share their native thread")
+	}
+	var threadID uint32
+	var handle windows.Handle
+	if err := thread.call(func() error {
+		threadID = windows.GetCurrentThreadId()
+		var err error
+		handle, err = windows.OpenThread(windows.SYNCHRONIZE, false, threadID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	runtime.LockOSThread()
+	callerID := windows.GetCurrentThreadId()
+	runtime.UnlockOSThread()
+	if threadID == callerID {
+		t.Fatal("CSRI thread is also executing callers")
+	}
+
+	if !bytes.Equal(draw(first, firstID), draw(second, secondID)) {
+		t.Fatal("identical tracks drew different pixels")
+	}
+	if err := CloseService(first); err != nil {
+		t.Fatal(err)
+	}
+	before := draw(second, secondID)
+	replacement := strings.Replace(representativeAegRendererASS, "Ordinary subtitle", "Replaced subtitle", 1)
+	if err := second.SetTrack(secondID, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(before, draw(second, secondID)) {
+		t.Fatal("track replacement did not change the rendered frame")
+	}
+	if err := second.CloseRenderer(secondID); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := windows.WaitForSingleObject(handle, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+		t.Fatalf("native thread did not survive the gap between sessions: state=%d err=%v", state, err)
+	}
+	if !bytes.Equal(before, draw(second, open(second))) {
+		t.Fatal("reopened renderer did not draw the original track")
+	}
+	if err := thread.call(func() error {
+		if id := windows.GetCurrentThreadId(); id != threadID {
+			return fmt.Errorf("CSRI work migrated from thread %d to %d", threadID, id)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := CloseService(second); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := windows.WaitForSingleObject(handle, 5000); err != nil || state != windows.WAIT_OBJECT_0 {
+		t.Fatalf("native thread did not exit after shutdown: state=%d err=%v", state, err)
+	}
+	moduleName, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var module windows.Handle
+	if err := windows.GetModuleHandleEx(windows.GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, moduleName, &module); err == nil {
+		t.Fatal("fixed DLL is still loaded after both hosts closed")
+	}
+}
+
+func TestVSFilterModPublicPreviewAndBGRXCompositeUseSameFrame(t *testing.T) {
+	service := newTestRendererService(t, fixedTestDLL(t))
 	sessionID, err := service.OpenRenderer(representativeAegRendererASS)
 	if err != nil {
 		t.Fatal(err)
