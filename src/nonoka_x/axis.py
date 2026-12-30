@@ -687,9 +687,12 @@ def _seat(starts: Sequence[float], lanes: Sequence[Mapping[str, Any]], reach: fl
         index += 1
     if best >= 0:
         return best
-    # The scan stops at the first lane starting after the span, so a span that
-    # ends before the axis begins never enters the loop at all -- it belongs on
-    # the line the scan would have started from, not on the last one.
+    if index < len(lanes):
+        lane = lanes[index]
+        # Correction artifacts can carry word times with start after end.
+        gap = max(lane["t0"] - t1, t0 - lane["t1"], 0.0)
+        if gap < nearest_gap:
+            return index
     return nearest if nearest_gap < float("inf") else min(index, len(lanes) - 1)
 
 

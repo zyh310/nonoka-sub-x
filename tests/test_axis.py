@@ -249,6 +249,31 @@ class ConformTests(unittest.TestCase):
         conformed = conform_to_axis(projection, rows)
         self.assertEqual([item["ja"] for item in conformed["subtitles"]], ["前", "後"])
 
+    def test_text_in_an_axis_gap_can_land_on_the_following_line(self) -> None:
+        rows = [row(0, 1), row(10, 11)]
+        projection = self.stable([{"t0": 9.5, "t1": 9.9, "ja": "Late."}])
+
+        result = conform_to_axis(projection, rows)["subtitles"]
+
+        self.assertEqual([(item["t0"], item["t1"], item["ja"]) for item in result], [
+            (0, 1, ""), (10, 11, "Late."),
+        ])
+
+    def test_axis_seating_uses_overlap_or_distance_and_breaks_ties_by_order(self) -> None:
+        gap_rows = [row(0, 1), row(10, 11)]
+        overlapping_rows = [row(0, 3), row(2, 5)]
+        for case, rows, t0, t1, expected in (
+            ("earlier row is nearer", gap_rows, 2, 3, ["Text", ""]),
+            ("equal distance", gap_rows, 4, 7, ["Text", ""]),
+            ("touches the following row", gap_rows, 9.5, 10, ["", "Text"]),
+            ("more overlap with the later row", overlapping_rows, 2.5, 4, ["", "Text"]),
+            ("equal positive overlap", overlapping_rows, 2, 3, ["Text", ""]),
+        ):
+            with self.subTest(case=case):
+                projection = self.stable([{"t0": t0, "t1": t1, "ja": "Text"}])
+                result = conform_to_axis(projection, rows)["subtitles"]
+                self.assertEqual([item["ja"] for item in result], expected)
+
     def test_an_axis_without_speakers_stays_one_lane(self) -> None:
         # No diarization and nothing in the axis to stand in for it: the result
         # is exactly what an ordinary transcription produces, which is the
@@ -384,6 +409,74 @@ class ProviderAxisTests(unittest.TestCase):
         written = self.provider.set_document_axis("loc_1", {"axis": axis})
         self.assertEqual(written["axis"], axis)
         self.assertEqual(self.provider.document_axis("loc_1")["axis"], axis)
+
+    def test_empty_axis_gap_seating_survives_result_writeback_in_both_modes(self) -> None:
+        words = [
+            {"word": "Late", "start": 9.5, "end": 9.8},
+            {"word": ".", "start": 9.8, "end": 9.9},
+        ]
+        transcript = {
+            "schema": 1, "engine": "fixture", "language": "ja", "duration": 11,
+            "lines": [{
+                "id": "1", "start": 9.5, "end": 9.9, "text": "Late.",
+                "words": [{"text": word["word"], "start": word["start"], "end": word["end"]} for word in words],
+            }],
+        }
+        correction = {
+            "schema": 1, "engine": "fixture", "mode": "final",
+            "lines": [{
+                "start": 9.5, "end": 9.9, "source": "Edited.", "translation": "Translation",
+                "words": words, "low_confidence": True,
+            }],
+        }
+
+        for mode in ("nnk", "aeg"):
+            for artifact, contents, expected_text in (
+                ("transcript_json", transcript, ("Late.", "", False)),
+                ("correction_json", correction, ("Edited.", "Translation", True)),
+            ):
+                with self.subTest(mode=mode, artifact=artifact):
+                    video_id = f"loc_{mode}_{artifact}"
+                    task_id = f"replay_{mode}_{artifact}"
+                    axis = {"kind": "empty", "filename": "timings.ass", "rows": [row(0, 1), row(10, 11)]}
+                    policy = {"axis": axis}
+                    if mode == "aeg":
+                        axis["aeg_source"] = True
+                        policy.update(result_mode="replace", expected_revision=-1, preserve_user_state=False)
+                    self.provider.set_document_axis(video_id, {"axis": {
+                        "kind": "accept-task-axis", "task_id": task_id, "document_projection": policy,
+                    }})
+                    result = self.provider.project_contents({
+                        "video_id": video_id, "task_id": task_id, "title": "Gap fixture",
+                        "artifacts": {artifact: json.dumps(contents)},
+                    })
+
+                    stored = self.provider.document(video_id)["subtitles"]
+                    self.assertEqual(stored, result["subtitles"])
+                    self.assertEqual([(item["t0"], item["t1"]) for item in stored], [(0, 1), (10, 11)])
+                    previous, following = stored
+                    self.assertEqual((previous["ja"], previous["zh"], previous.get("words", [])), ("", "", []))
+                    self.assertEqual((following["ja"], following["zh"], bool(following.get("low_conf"))), expected_text)
+                    self.assertEqual(following["words"], words)
+
+    def test_empty_axis_uses_the_same_gap_for_a_reversed_correction_word(self) -> None:
+        video_id = "loc_reversed_word"
+        word = {"word": "Raw", "start": 14, "end": 9}
+        self.provider.set_document_axis(video_id, {"axis": {
+            "kind": "empty", "rows": [row(0, 12), row(10, 11)],
+        }})
+        correction = {
+            "schema": 1, "engine": "fixture", "mode": "final",
+            "lines": [{"start": 1, "end": 2, "source": "Edited.", "words": [word]}],
+        }
+
+        self.provider.project_contents({
+            "video_id": video_id, "task_id": "replay_reversed_word", "title": "Reversed word fixture",
+            "artifacts": {"correction_json": json.dumps(correction)},
+        })
+
+        stored = self.provider.document(video_id)["subtitles"]
+        self.assertEqual([item.get("words", []) for item in stored], [[word], []])
 
     def test_releasing_rejected_relay_does_not_touch_the_next_axis_or_its_policy(self) -> None:
         video_id = "loc_1"
