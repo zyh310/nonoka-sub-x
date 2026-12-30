@@ -179,7 +179,7 @@ function indexedField(value: string, skipTags: boolean, insensitive: boolean): I
 interface MatchRange {
   start: number;
   end: number;
-  regex?: { match: RegExpMatchArray; source: string };
+  regex?: { match: RegExpMatchArray; source: string; rawStart: number; includePrefix: boolean };
 }
 
 function indexedStartAt(indexed: IndexedText, rawStart: number): number {
@@ -228,13 +228,14 @@ function findMatches(value: string, options: AegFindReplaceOptions, rawStart = 0
     expression.lastIndex = searchStart - fieldOffset;
     const matches: MatchRange[] = [];
     for (const match of searchText.matchAll(expression)) {
+      const regex = { match, source, rawStart, includePrefix };
       const startAt = fieldOffset + (match.index ?? 0);
       const endAt = startAt + match[0].length;
       if (endAt === startAt) {
         const boundary = indexed.starts[startAt] ?? value.length;
-        matches.push({ start: boundary, end: boundary, regex: { match, source } });
+        matches.push({ start: boundary, end: boundary, regex });
       } else if (indexed.starts[startAt] !== undefined && indexed.ends[endAt - 1] !== undefined) {
-        matches.push({ start: indexed.starts[startAt], end: indexed.ends[endAt - 1], regex: { match, source } });
+        matches.push({ start: indexed.starts[startAt], end: indexed.ends[endAt - 1], regex });
       }
     }
     return matches;
@@ -292,12 +293,20 @@ function orderedFromActive<T extends { id: string }>(items: T[], activeID: strin
   return [...items.slice(first), ...items.slice(0, first)];
 }
 
+function isReplaceableMatch(range: MatchRange, options: AegFindReplaceOptions): boolean {
+  // A longer raw span crosses a skipped block. Its position inside a
+  // replacement is undefined if the visible text changes length.
+  return options.field !== "text" || !options.skipTags || !range.regex
+    || range.end - range.start === range.regex.match[0].length;
+}
+
 function nextMatch(
   rows: SharedAssEvent[],
   context: AegFindReplaceContext,
   options: AegFindReplaceOptions,
   mode: "find-next" | "replace-next",
   skipZeroWidthAtCursor = false,
+  afterSkippedMatch?: MatchRange,
 ): { event: SharedAssEvent; range: MatchRange } | null {
   const selectedOnly = options.limitTo === "selected" && context.grid.selectedEventIDs.size > 1;
   const eligible = rows.filter(event =>
@@ -314,31 +323,39 @@ function nextMatch(
       ? Math.max(0, mode === "replace-next"
         ? context.textSelection?.start ?? 0 : context.textSelection?.end ?? 0)
       : 0;
-    const match = findMatches(valueFor(event, options.field), options, cursor)
-      .find(range => !skipZeroWidthAtCursor || !activeTextSearch || range.start !== cursor || range.end !== cursor);
+    const skipped = activeTextSearch ? afterSkippedMatch : undefined;
+    // Resume the same search after a skipped selection so a later match can
+    // still use the original lookbehind context.
+    const match = findMatches(valueFor(event, options.field), options, skipped?.regex?.rawStart ?? cursor,
+      skipped?.regex?.includePrefix)
+      .find(range => (!skipped || range.start >= skipped.end)
+        && (mode !== "replace-next" || isReplaceableMatch(range, options))
+        && (!skipZeroWidthAtCursor || !activeTextSearch || range.start !== cursor || range.end !== cursor));
     if (match) return { event, range: match };
   }
   return null;
 }
 
-function replaceRange(value: string, range: MatchRange, options: AegFindReplaceOptions): string {
-  let replacement = options.replace;
-  if (range.regex) {
-    const { input = "", index = 0, 0: matchedText } = range.regex.match;
+function replacementForRange(value: string, range: MatchRange, options: AegFindReplaceOptions): string {
+  if (!range.regex) return options.replace;
+  const { input = "", index = 0, 0: matchedText } = range.regex.match;
+  if (options.field !== "text" && !matchedText.length) {
+    // Metadata search selects Events, so keep native replacement behavior for zero-width matches there.
     const rawSpan = value.slice(range.start, range.end);
-    if (rawSpan !== matchedText || (options.field !== "text" && !matchedText.length)) {
-      // Aeg applies the regex to the raw span when a match crosses a skipped block.
-      // Metadata search selects Events, so keep native replacement behavior for zero-width matches there.
-      replacement = rawSpan.replace(new RegExp(options.find, options.matchCase ? "u" : "iu"), replacement);
-    } else {
-      // Expand captures in the same field context that produced the match.
-      const end = index + matchedText.length;
-      const expression = new RegExp(range.regex.source, options.matchCase ? "uy" : "iuy");
-      expression.lastIndex = index;
-      const replaced = input.replace(expression, replacement);
-      replacement = replaced.slice(index, replaced.length - (input.length - end));
-    }
+    return rawSpan.replace(new RegExp(options.find, options.matchCase ? "u" : "iu"), options.replace);
   }
+  if (!options.replace.includes("$")) return options.replace;
+
+  // Expand captures in the same field context that produced the match.
+  const end = index + matchedText.length;
+  const expression = new RegExp(range.regex.source, options.matchCase ? "uy" : "iuy");
+  expression.lastIndex = index;
+  const replaced = input.replace(expression, options.replace);
+  return replaced.slice(index, replaced.length - (input.length - end));
+}
+
+function replaceRange(value: string, range: MatchRange, options: AegFindReplaceOptions): string {
+  const replacement = replacementForRange(value, range, options);
   return value.slice(0, range.start) + replacement + value.slice(range.end);
 }
 
@@ -412,20 +429,22 @@ function nextFieldMatchAfterReplacement(
 }
 
 function replaceAllField(value: string, options: AegFindReplaceOptions): { value: string; count: number } {
-  if (options.useRegex) {
-    // Aeg uses the configured matcher as an eligibility gate, then applies the
-    // regex replacement to the raw field. This lets a qualifying Text Event
-    // also replace matching override-tag content.
+  if (options.useRegex && (options.field !== "text" || !options.skipTags)) {
     if (!findMatches(value, options).length) return { value, count: 0 };
     const expression = new RegExp(options.find, `${options.matchCase ? "u" : "iu"}g`);
     const count = [...value.matchAll(expression)].length;
     return { value: value.replace(expression, options.replace), count };
   }
-  const matches = findMatches(value, options);
+  const matches = findMatches(value, options).filter(range => isReplaceableMatch(range, options));
   if (!matches.length) return { value, count: 0 };
-  let result = value;
-  for (const match of matches.reverse()) result = replaceRange(result, match, options);
-  return { value: result, count: matches.length };
+  const parts: string[] = [];
+  let end = 0;
+  for (const match of matches) {
+    parts.push(value.slice(end, match.start), replacementForRange(value, match, options));
+    end = match.end;
+  }
+  parts.push(value.slice(end));
+  return { value: parts.join(""), count: matches.length };
 }
 
 function runAction(
@@ -465,6 +484,7 @@ function runAction(
 
   // Text Replace Next first replaces only an exact current selection. Otherwise
   // it selects the next match, matching Aeg's two-step Replace Next behavior.
+  let skippedMatch: MatchRange | undefined;
   if (options.field === "text" && context.grid.activeEventID && !skipZeroWidthAtCursor) {
     const active = rows.find(event => event.id === context.grid.activeEventID);
     if (active && (!options.ignoreComments || active.kind !== "Comment")) {
@@ -475,12 +495,14 @@ function runAction(
         // A match already selected by Find may need text to the left of the cursor for its lookbehind.
         ?? (options.useRegex && selection.start > 0
           ? findMatches(oldValue, options, selection.start, true).find(isSelection) : undefined);
-      if (selectedMatch) {
+      if (selectedMatch && !isReplaceableMatch(selectedMatch, options)) {
+        skippedMatch = selectedMatch;
+      } else if (selectedMatch) {
         const newValue = replaceRange(oldValue, selectedMatch, options);
         const insertedLength = newValue.length - (oldValue.length - (selectedMatch.end - selectedMatch.start));
         const changedEvents = applyChanges(context, options, new Map([[active.id, newValue]]));
         const nextContext = { ...context, textSelection: { start: selectedMatch.start + insertedLength, end: selectedMatch.start + insertedLength } };
-        const next = nextMatch(rows, nextContext, options, "find-next", selectedMatch.start === selectedMatch.end);
+        const next = nextMatch(rows, nextContext, options, "replace-next", selectedMatch.start === selectedMatch.end);
         const result = next
           ? makeResult(context, next.event, next.range, options, selectedMulti)
           : resultFromGrid(context, {
@@ -499,7 +521,7 @@ function runAction(
     }
   }
 
-  const match = nextMatch(rows, context, options, "replace-next", skipZeroWidthAtCursor);
+  const match = nextMatch(rows, context, options, "replace-next", skipZeroWidthAtCursor, skippedMatch);
   if (!match) return resultFromGrid(context, { message: options.find ? "未找到匹配项。" : "请输入查找内容。" });
   if (options.field === "text") return makeResult(context, match.event, match.range, options, selectedMulti);
   if (match.event.id !== context.grid.activeEventID) {

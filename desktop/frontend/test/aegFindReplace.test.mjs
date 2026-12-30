@@ -158,29 +158,65 @@ test("Replace All changes visible selected rows in one shared history boundary a
   assert.notEqual(exportAssDocument(document), originalAss);
 });
 
-test("Regex Replace All preserves Aeg's raw-field Skip Tags behavior", () => {
-  const document = documentWithEvents(["{\\foo}foo"]);
+test("Regex Skip Tags finds Text across an override block and skips it in both replacement commands", () => {
+  const document = documentWithEvents(["c{\\i1}at"]);
   const [event] = document.events;
   const grid = createAegGridState(document);
-  const result = createAegFindReplaceWorkflow(memoryStorage()).execute("replace",
-    options({ find: "foo", replace: "bar", useRegex: true, skipTags: true }),
-    { document, grid }, "replace-all");
-
-  assert.equal(result.count, 2);
-  assert.equal(event.text, "{\\bar}bar");
+  const workflow = createAegFindReplaceWorkflow(memoryStorage());
+  const context = { document, grid, beforeEdit: () => assert.fail("the cross-tag match is skipped") };
+  const originalAss = exportAssDocument(document);
+  for (const replace of ["dog", "kitten"]) {
+    const search = options({ find: "cat", replace, useRegex: true, skipTags: true });
+    const found = workflow.execute("replace", search, context, "find-next");
+    assert.deepEqual(found.textSelection, { eventID: event.id, start: 0, end: 8 });
+    const single = workflow.execute("replace", search, { ...context, textSelection: found.textSelection }, "replace-next");
+    assert.equal(single.count, 0);
+    assert.equal(single.changed, false);
+    const all = workflow.execute("replace", search, context, "replace-all");
+    assert.equal(all.count, 0);
+    assert.equal(all.changed, false);
+    assert.equal(exportAssDocument(document), originalAss);
+  }
 });
 
-test("Regex Replace All uses Skip Tags as the source eligibility gate", () => {
-  const document = documentWithEvents(["{\\foo}plain"]);
-  const [event] = document.events;
-  const grid = createAegGridState(document);
-  const result = createAegFindReplaceWorkflow(memoryStorage()).execute("replace",
-    options({ find: "foo", replace: "bar", useRegex: true, skipTags: true }),
-    { document, grid }, "replace-all");
+test("Regex Skip Tags replaces only the body when the tag contains the same match", () => {
+  const search = options({ find: "cat", replace: "dog", useRegex: true, skipTags: true });
+  for (const action of ["replace-next", "replace-all"]) {
+    const document = documentWithEvents(["{\\cat}cat"]);
+    const [event] = document.events;
+    const grid = createAegGridState(document);
+    const workflow = createAegFindReplaceWorkflow(memoryStorage());
+    const context = { document, grid, textSelection: { start: 0, end: 0 } };
+    if (action === "replace-next") {
+      const selected = workflow.execute("replace", search, context, action);
+      assert.equal(selected.count, 0);
+      assert.equal(event.text, "{\\cat}cat");
+      assert.deepEqual(selected.textSelection, { eventID: event.id, start: 6, end: 9 });
+      context.textSelection = selected.textSelection;
+    }
+    const result = workflow.execute("replace", search, context, action);
+    assert.equal(result.count, 1, action);
+    assert.equal(event.text, "{\\cat}dog", action);
+    assert.ok(exportAssDocument(document).trimEnd().endsWith(",{\\cat}dog"), action);
+  }
+});
 
-  assert.equal(result.count, 0);
-  assert.equal(result.changed, false);
-  assert.equal(event.text, "{\\foo}plain", "tag-only regex matches do not make the Event eligible for Replace All");
+test("Regex Replace All excludes tag-only matches only with Skip Tags enabled", () => {
+  const document = documentWithEvents(["{\\cat}plain", "{\\cat}cat"]);
+  const [tagOnly, both] = document.events;
+  const grid = createAegGridState(document);
+  const workflow = createAegFindReplaceWorkflow(memoryStorage());
+  const search = options({ find: "cat", replace: "dog", useRegex: true, skipTags: true });
+  const context = { document, grid };
+  const visible = workflow.execute("replace", search, context, "replace-all");
+  assert.equal(visible.count, 1);
+  assert.equal(tagOnly.text, "{\\cat}plain");
+  assert.equal(both.text, "{\\cat}dog");
+
+  const raw = workflow.execute("replace", { ...search, skipTags: false }, context, "replace-all");
+  assert.equal(raw.count, 2);
+  assert.equal(tagOnly.text, "{\\dog}plain");
+  assert.equal(both.text, "{\\dog}dog");
 });
 
 test("metadata Replace Next replaces the active Event then selects the next matching Event", () => {
@@ -388,24 +424,56 @@ test("Find Next advances past the last zero-width hit, including across event wr
   assert.equal(second.text, "-ax");
 });
 
-test("Replace Next uses the raw span across a skipped block and leaves ignored comments alone", () => {
-  const document = documentWithEvents(["c{\\b1}at right", "cat right"]);
+test("Regex Replace Next continues past cross-tag matches before and after replacing a valid match", () => {
+  const document = documentWithEvents(["c{\\b1}at cat c{\\i1}at cat", "cat"]);
   const [dialogue, comment] = document.events;
   comment.kind = "Comment";
   const grid = createAegGridState(document);
   const workflow = createAegFindReplaceWorkflow();
-  const search = options({ find: "cat(?= right)", replace: "dog", useRegex: true, skipTags: true, ignoreComments: true });
-  const context = { document, grid, textSelection: { start: 0, end: 8 } };
-  assert.equal(workflow.execute("replace", search, context, "replace-next").changed, false);
-  assert.equal(dialogue.text, "c{\\b1}at right");
+  const search = options({ find: "c(a)t", replace: "d$1g", useRegex: true, skipTags: true, ignoreComments: true });
+  const context = { document, grid, textSelection: { start: 0, end: 0 } };
+  const found = workflow.execute("replace", search, context, "find-next");
+  assert.deepEqual(found.textSelection, { eventID: dialogue.id, start: 0, end: 8 });
+  context.textSelection = found.textSelection;
+  const next = workflow.execute("replace", search, context, "replace-next");
+  assert.equal(next.count, 0);
+  assert.deepEqual(next.textSelection, { eventID: dialogue.id, start: 9, end: 12 });
+  context.textSelection = next.textSelection;
+  const replaced = workflow.execute("replace", search, context, "replace-next");
+  assert.equal(replaced.count, 1);
+  assert.equal(dialogue.text, "c{\\b1}at dag c{\\i1}at cat");
+  assert.deepEqual(replaced.textSelection, { eventID: dialogue.id, start: 22, end: 25 });
   grid.activeEventID = comment.id;
   context.textSelection = { start: 0, end: 3 };
   assert.equal(workflow.execute("replace", search, context, "replace-next").changed, false);
-  assert.equal(comment.text, "cat right");
-  grid.activeEventID = dialogue.id;
-  context.textSelection = { start: 0, end: 8 };
-  assert.equal(workflow.execute("replace", { ...search, find: "c.*at" }, context, "replace-next").changed, true);
-  assert.equal(dialogue.text, "dog right", "the regex that also matches the raw ASS span still replaces it");
+  assert.equal(comment.text, "cat");
+});
+
+test("Regex Replace All skips a cross-tag match that could also consume the raw tag", () => {
+  const document = documentWithEvents(["c{\\i1}at cat"]);
+  const [event] = document.events;
+  const grid = createAegGridState(document);
+  const search = options({ find: "c.*?(at)", replace: "[$1]", useRegex: true, skipTags: true });
+  const result = createAegFindReplaceWorkflow().execute("replace", search, { document, grid }, "replace-all");
+  assert.equal(result.count, 1);
+  assert.equal(event.text, "c{\\i1}at [at]");
+});
+
+test("Regex Replace Next keeps the original search context when skipping a selected cross-tag match", () => {
+  const document = documentWithEvents(["lead c{\\i1}at dog"]);
+  const [event] = document.events;
+  const grid = createAegGridState(document);
+  const workflow = createAegFindReplaceWorkflow();
+  const search = options({ find: "cat|(?<=lead cat )dog", replace: "pig", useRegex: true, skipTags: true });
+  const context = { document, grid };
+  const found = workflow.execute("replace", search, context, "find-next");
+  assert.deepEqual(found.textSelection, { eventID: event.id, start: 5, end: 13 });
+  const next = workflow.execute("replace", search, { ...context, textSelection: found.textSelection }, "replace-next");
+  assert.equal(next.count, 0);
+  assert.deepEqual(next.textSelection, { eventID: event.id, start: 14, end: 17 });
+  const replaced = workflow.execute("replace", search, { ...context, textSelection: next.textSelection }, "replace-next");
+  assert.equal(replaced.count, 1);
+  assert.equal(event.text, "lead c{\\i1}at pig");
 });
 
 test("Replace Next skips the original zero-width location after a final insertion", () => {
