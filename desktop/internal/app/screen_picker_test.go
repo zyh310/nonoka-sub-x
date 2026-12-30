@@ -1,10 +1,47 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
 )
+
+func TestScreenColorPickerPublishesZeroCoordinates(t *testing.T) {
+	driver := &fakeScreenColorPickerDriver{}
+	picker := newScreenColorPickerControllerWithDriver(driver)
+	var events []screenColorPickerEvent
+	if err := picker.start("edge", func(event screenColorPickerEvent) {
+		events = append(events, event)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pixels := make([]byte, screenColorSampleSize*screenColorSampleSize*4)
+	driver.callbacks.move(-12, 0, pixels)
+	driver.callbacks.confirm(0, -24, pixels)
+
+	if len(events) != 2 {
+		t.Fatalf("screen picker published %d events, want 2", len(events))
+	}
+	for index, want := range [][2]int{{-12, 0}, {0, -24}} {
+		data, err := json.Marshal(events[index])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var coords struct {
+			X *int `json:"x"`
+			Y *int `json:"y"`
+		}
+		if err := json.Unmarshal(data, &coords); err != nil {
+			t.Fatal(err)
+		}
+		if coords.X == nil || coords.Y == nil {
+			t.Errorf("%s omitted a coordinate at %v", events[index].Type, want)
+		} else if *coords.X != want[0] || *coords.Y != want[1] {
+			t.Errorf("%s coordinates = (%d, %d), want %v", events[index].Type, *coords.X, *coords.Y, want)
+		}
+	}
+}
 
 type fakeScreenColorPickerDriver struct {
 	callbacks screenColorPickerCallbacks

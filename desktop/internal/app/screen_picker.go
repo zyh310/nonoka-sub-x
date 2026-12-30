@@ -14,8 +14,8 @@ const screenColorPickerEventName = "aeg:screen-color-picker"
 type screenColorPickerEvent struct {
 	SessionID string `json:"sessionId"`
 	Type      string `json:"type"`
-	X         int    `json:"x,omitempty"`
-	Y         int    `json:"y,omitempty"`
+	X         int    `json:"x"`
+	Y         int    `json:"y"`
 	Width     int    `json:"width,omitempty"`
 	Height    int    `json:"height,omitempty"`
 	Pixels    []byte `json:"pixels,omitempty"`

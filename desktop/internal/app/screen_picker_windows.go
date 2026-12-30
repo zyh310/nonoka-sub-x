@@ -3,6 +3,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -13,21 +14,22 @@ import (
 )
 
 const (
-	hcAction       = 0
-	whKeyboardLL   = 13
-	whMouseLL      = 14
-	wmQuit         = 0x0012
-	wmKeyDown      = 0x0100
-	wmSysKeyDown   = 0x0104
-	wmMouseMove    = 0x0200
-	wmLeftButtonUp = 0x0202
-	wmLeftButtonDn = 0x0201
-	virtualKeyEsc  = 0x1B
-	pmNoRemove     = 0x0000
-	dibRGBColors   = 0
-	biRGB          = 0
-	srccopy        = 0x00CC0020
-	captureBLT     = 0x40000000
+	hcAction        = 0
+	whKeyboardLL    = 13
+	whMouseLL       = 14
+	wmQuit          = 0x0012
+	wmKeyDown       = 0x0100
+	wmSysKeyDown    = 0x0104
+	wmMouseMove     = 0x0200
+	wmLeftButtonUp  = 0x0202
+	wmLeftButtonDn  = 0x0201
+	wmPickerPreview = 0x8000 // WM_APP on the picker's private thread queue
+	virtualKeyEsc   = 0x1B
+	pmNoRemove      = 0x0000
+	dibRGBColors    = 0
+	biRGB           = 0
+	srccopy         = 0x00CC0020
+	captureBLT      = 0x40000000
 )
 
 var (
@@ -50,6 +52,7 @@ var (
 	selectObject         = gdi32.NewProc("SelectObject")
 	deleteObject         = gdi32.NewProc("DeleteObject")
 	bitBlt               = gdi32.NewProc("BitBlt")
+	gdiFlush             = gdi32.NewProc("GdiFlush")
 	activeWindowsPicker  atomic.Pointer[windowsScreenPickerRun]
 	mouseHookCallback    = syscall.NewCallback(onWindowsScreenMouseHook)
 	keyboardHookCallback = syscall.NewCallback(onWindowsScreenKeyboardHook)
@@ -61,18 +64,20 @@ type windowsScreenColorPickerDriver struct {
 }
 
 type windowsScreenPickerRun struct {
-	callbacks    screenColorPickerCallbacks
-	ready        chan error
-	done         chan struct{}
-	dispatchDone chan struct{}
-	events       chan windowsPickerQueuedEvent
-	threadID     atomic.Uint32
-	mouseHook    uintptr
-	keyboardHook uintptr
-	capture      *windowsScreenCapture
-	finished     bool
-	leftPressed  bool
-	lastSample   time.Time
+	callbacks      screenColorPickerCallbacks
+	ready          chan error
+	done           chan struct{}
+	dispatchDone   chan struct{}
+	events         chan windowsPickerQueuedEvent
+	threadID       atomic.Uint32
+	mouseHook      uintptr
+	keyboardHook   uintptr
+	capture        *windowsScreenCapture
+	finished       bool
+	leftPressed    bool
+	lastSample     time.Time
+	previewPoint   winPoint
+	previewPending bool
 }
 
 type windowsPickerQueuedEvent struct {
@@ -281,7 +286,18 @@ func (r *windowsScreenPickerRun) messageLoop(driver *windowsScreenColorPickerDri
 			r.finish(windowsPickerQueuedEvent{kind: "error", err: fmt.Errorf("desktop picker message loop: %w", getErr)})
 			return
 		}
+		if message.message == wmPickerPreview {
+			r.samplePreview()
+		}
 	}
+}
+
+func (r *windowsScreenPickerRun) samplePreview() {
+	if r.finished || !r.previewPending {
+		return
+	}
+	r.previewPending = false
+	r.sample("move", int(r.previewPoint.x), int(r.previewPoint.y))
 }
 
 func onWindowsScreenMouseHook(code, message uintptr, data unsafe.Pointer) uintptr {
@@ -295,10 +311,16 @@ func onWindowsScreenMouseHook(code, message uintptr, data unsafe.Pointer) uintpt
 	}
 	switch message {
 	case wmMouseMove:
-		info := (*lowLevelMouseInfo)(data)
-		if time.Since(run.lastSample) >= 30*time.Millisecond {
-			run.lastSample = time.Now()
-			if !run.sample("move", int(info.point.x), int(info.point.y)) {
+		if now := time.Now(); !run.previewPending && now.Sub(run.lastSample) >= 30*time.Millisecond {
+			run.lastSample = now
+			info := (*lowLevelMouseInfo)(data)
+			run.previewPoint = info.point
+			run.previewPending = true
+			// Coordinates belong to this run even if the wakeup outlives it
+			// and the next run happens to reuse this OS thread.
+			posted, _, err := postThreadMessageW.Call(uintptr(run.threadID.Load()), wmPickerPreview, 0, 0)
+			if posted == 0 {
+				run.finish(windowsPickerQueuedEvent{kind: "error", err: fmt.Errorf("queue screen picker preview: %w", err)})
 				return 1
 			}
 		}
@@ -337,11 +359,11 @@ func (r *windowsScreenPickerRun) callNext(hook uintptr, code uintptr, message ui
 	return result
 }
 
-func (r *windowsScreenPickerRun) sample(kind string, x, y int) bool {
+func (r *windowsScreenPickerRun) sample(kind string, x, y int) {
 	pixels, err := r.capture.read(x, y)
 	if err != nil {
 		r.finish(windowsPickerQueuedEvent{kind: "error", err: err})
-		return false
+		return
 	}
 	event := windowsPickerQueuedEvent{kind: kind, x: x, y: y, pixels: pixels}
 	if kind == "confirm" {
@@ -349,7 +371,6 @@ func (r *windowsScreenPickerRun) sample(kind string, x, y int) bool {
 	} else {
 		r.enqueue(event)
 	}
-	return true
 }
 
 func (r *windowsScreenPickerRun) finish(event windowsPickerQueuedEvent) {
@@ -414,12 +435,18 @@ func newWindowsScreenCapture(width, height int) (*windowsScreenCapture, error) {
 
 func (c *windowsScreenCapture) read(x, y int) ([]byte, error) {
 	left, top := screenSampleCropOrigin(x, y, c.width)
+	bgrx := unsafe.Slice(c.bits, c.width*c.height*4)
+	// GDI can leave the cells outside the screen untouched. Keep the requested
+	// origin so that clipping never shifts the cursor away from the centre.
+	clear(bgrx)
 	if result, _, err := bitBlt.Call(c.memoryDC, 0, 0, uintptr(c.width), uintptr(c.height), c.screenDC,
 		uintptr(int64(left)), uintptr(int64(top)), srccopy|captureBLT); result == 0 {
 		return nil, fmt.Errorf("capture desktop pixels: %w", err)
 	}
-	length := c.width * c.height * 4
-	bgrx := unsafe.Slice(c.bits, length)
+	// Synchronise GDI writes before accessing the DIB section directly.
+	if result, _, _ := gdiFlush.Call(); result == 0 {
+		return nil, errors.New("flush screen sample bitmap failed")
+	}
 	return screenBGRXToRGBA(bgrx), nil
 }
 
