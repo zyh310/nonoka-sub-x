@@ -212,6 +212,9 @@ func documentPayload(document map[string]any) (map[string]any, error) {
 	if document == nil {
 		return nil, errors.New("document is required")
 	}
+	if _, supplied := document["ass_document"]; supplied {
+		return nil, errors.New("插件不能写入已停用的 ass_document 字段")
+	}
 	revision, ok := document["rev"].(float64)
 	if !ok || revision != math.Trunc(revision) || revision < 0 {
 		return nil, errors.New("document rev is required; read the document first and save the revision you edited")
@@ -329,22 +332,6 @@ func documentPayload(document map[string]any) (map[string]any, error) {
 			return nil, errors.New("document original_output_enabled must be a boolean")
 		}
 		payload["original_output_enabled"] = enabled
-	}
-	if raw, present := document["ass_document"]; present && raw != nil {
-		shared, valid := raw.(map[string]any)
-		if !valid {
-			return nil, errors.New("文档 ass_document 必须是对象")
-		}
-		schema, valid := shared["schema"].(float64)
-		if !valid || schema != 1 {
-			return nil, errors.New("文档 ass_document 需要 schema 1")
-		}
-		for _, field := range []string{"styles", "events", "eventOrder", "nodes"} {
-			if _, valid := shared[field].([]any); !valid {
-				return nil, fmt.Errorf("文档 ass_document 的 %s 必须是列表", field)
-			}
-		}
-		payload["ass_document"] = shared
 	}
 	if raw, present := document["project_metadata"]; present && raw != nil {
 		metadata, valid := raw.(map[string]any)

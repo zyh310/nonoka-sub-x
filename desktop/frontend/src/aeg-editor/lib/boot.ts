@@ -76,8 +76,7 @@ export function documentState(data: EditDocument, mediaID: string, sourceAss?: s
     effects,
     assDocument,
     legacyOriginalOutputEnabled: data.original_output_enabled,
-    originalSourceEventIDs: originalSourceEventIDsForRole(data.import_role,
-      data.edit_baseline?.ass_document?.events, assDocument?.events),
+    originalSourceEventIDs: originalSourceEventIDsForRole(data.import_role, assDocument.events),
     styles: typeof data.styles === "string" ? data.styles : commonStylesForAegDocument(assDocument),
   };
 }
@@ -115,7 +114,7 @@ export async function runAegBootSequence(onError: (error: unknown) => void, sign
     if (!isCurrentEditorSession(identity) || signal?.aborted) return;
     if (draft) window.history.replaceState(null, "", window.location.search);
     const data = structuredClone(draft ?? readOutcome.document);
-    const sourceAss = data.ass_import && !data.aeg_document && !data.ass_document
+    const sourceAss = data.ass_import && !data.aeg_document
       ? (await documents.assSource(data.video_id, data.ass_import.sha)).text
       : undefined;
     if (!isCurrentEditorSession(identity) || signal?.aborted) return;

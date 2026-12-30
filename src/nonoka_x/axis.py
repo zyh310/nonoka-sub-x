@@ -359,54 +359,6 @@ def normalize_axis(
     return normalized
 
 
-def validate_ass_axis_event_references(
-    rows: Sequence[Mapping[str, Any]], ass_document: Mapping[str, Any]
-) -> None:
-    """Reject local axis identities that do not belong to the imported ASS."""
-
-    raw_events = ass_document.get("events")
-    if not isinstance(raw_events, Sequence) or isinstance(raw_events, (str, bytes)):
-        raise AxisError("ASS document events must be a list")
-    events_by_id: dict[str, Mapping[str, Any]] = {}
-    for index, event in enumerate(raw_events, start=1):
-        if not isinstance(event, Mapping):
-            raise AxisError(f"ASS Event {index} is not an object")
-        event_id = event.get("id")
-        if not isinstance(event_id, str) or not event_id:
-            raise AxisError(f"ASS Event {index} has no stable identity")
-        if event_id in events_by_id:
-            raise AxisError(f"ASS document has duplicate Event identity {event_id!r}")
-        events_by_id[event_id] = event
-
-    used_ids: set[str] = set()
-    for row_index, row in enumerate(rows, start=1):
-        references: list[tuple[str, str | None]] = []
-        source_event_id = row.get("source_ass_event_id")
-        if source_event_id:
-            references.append((source_event_id, row.get("source_ass_style")))
-        event_ids = row.get("ass_event_ids")
-        styles = row.get("style")
-        if isinstance(event_ids, Mapping):
-            for language in ("ja", "zh"):
-                event_id = event_ids.get(language)
-                if event_id:
-                    expected_style = styles.get(language) if isinstance(styles, Mapping) else None
-                    references.append((event_id, expected_style))
-        for event_id, expected_style in references:
-            event = events_by_id.get(event_id)
-            if event is None:
-                raise AxisError(f"axis row {row_index} references unknown ASS Event {event_id!r}")
-            if event_id in used_ids:
-                raise AxisError(f"axis row {row_index} reuses ASS Event identity {event_id!r}")
-            if event.get("kind") != "Dialogue":
-                raise AxisError(f"axis row {row_index} references non-Dialogue Event {event_id!r}")
-            fields = event.get("fields")
-            actual_style = str(fields.get("style") or "").strip() if isinstance(fields, Mapping) else ""
-            if expected_style is not None and expected_style != actual_style:
-                raise AxisError(f"axis row {row_index} has a Style that does not match Event {event_id!r}")
-            used_ids.add(event_id)
-
-
 def axis_speakers(
     rows: Sequence[Mapping[str, Any]], *, max_speakers: int = MAX_SPEAKERS
 ) -> list[str]:

@@ -5,7 +5,6 @@ import { assNm, assTs } from "../subtitles/format.ts";
 import { parseAssFile } from "../subtitles/ass/file.ts";
 import { writeImportedAss } from "../subtitles/ass/write.ts";
 import { assHeadOf, composeSheet, resolveStyleIn } from "../subtitles/styles.ts";
-import { replaceAssTextFromNnk } from "../subtitles/assTextProjection.ts";
 import { normalizeSegAss } from "../subtitles/segment.ts";
 import type { SubtitleSegment } from "../subtitles/types.ts";
 import {
@@ -359,26 +358,6 @@ function applyStoredAegDocument(
   return document;
 }
 
-function mergeLegacyAssDocument(
-  document: SharedSubtitleDocument,
-  edit: SharedDocumentRows,
-): SharedSubtitleDocument {
-  const eventByID = new Map(document.events.map(event => [event.id, event]));
-  for (const segment of segmentsOf(edit)) {
-    for (const side of ["ja", "zh"] as const) {
-      const eventID = segment.ass_event_ids?.[side];
-      const event = eventID ? eventByID.get(eventID) : undefined;
-      if (!event || event.kind !== "Dialogue") continue;
-      event.fields.start = assTs(segment.t0);
-      event.fields.end = assTs(segment.t1);
-      event.fields.style = segment.style?.[side] ?? event.fields.style ?? "";
-      const replacement = replaceAssTextFromNnk(event.text, segment[side] ?? "");
-      if (replacement !== null) event.text = replacement;
-    }
-  }
-  return document;
-}
-
 export interface AegDocumentBuildResult {
   document: SharedSubtitleDocument;
   initialImport: boolean;
@@ -426,7 +405,6 @@ function buildFromImportedAss(edit: EditDocument, text: string): SharedSubtitleD
     if (!ass || segment.pos) return [];
     const sourceRow = { ...segment, ass };
     rows.set(sourceRow, segment);
-    delete segment.ass_event_ids;
     return [sourceRow];
   });
   const visible = <T extends { ja: { hidden: boolean }; zh: { hidden: boolean } }>(track: T): T =>
@@ -469,8 +447,8 @@ export function buildAegSharedDocument(edit: EditDocument, sourceAss?: string): 
     if (!validAegDocument(edit.aeg_document)) throw new Error("Aeg 扩展格式或正文类型标记无效");
     return { document: applyStoredAegDocument(empty, edit.aeg_document, edit), initialImport: false };
   }
-  if (edit.ass_document)
-    return { document: mergeLegacyAssDocument(structuredClone(edit.ass_document), edit), initialImport: true };
+  // Rebuilding assigns new Event IDs. Existing references belong to a discarded ASS view.
+  for (const segment of segmentsOf(edit)) delete segment.ass_event_ids;
   if (edit.ass_import && sourceAss !== undefined)
     return { document: buildFromImportedAss(edit, sourceAss), initialImport: true };
 

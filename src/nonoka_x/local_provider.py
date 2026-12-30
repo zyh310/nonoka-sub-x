@@ -33,7 +33,6 @@ from .axis import (
     normalize_axis,
     restore_aeg_ass_source_rows,
     split_diarized_tracks,
-    validate_ass_axis_event_references,
 )
 from .document_store import (
     DocumentError,
@@ -2432,6 +2431,11 @@ class LocalProvider:
 
     def _document_with_version_metadata(self, document: dict[str, Any], document_id: str) -> dict[str, Any]:
         media_id, _version_id = self.documents.split_document_id(document_id)
+        # Leave old on-disk data intact, but keep the retired extension out of editor and plugin responses.
+        document.pop("ass_document", None)
+        baseline = document.get("edit_baseline")
+        if isinstance(baseline, dict):
+            baseline.pop("ass_document", None)
         document.setdefault("document_id", document_id)
         document["versions"] = self.documents.version_options(media_id)
         document["latest_result_document_id"] = self.documents.latest_result_document_id(media_id)
@@ -2729,14 +2733,11 @@ class LocalProvider:
             raise ProviderError("invalid_document", "Invalid document id")
         if "ass" in payload:
             return self._import_ass(video_id, payload)
-        raw_ass_document = payload.get("ass_document")
-        if raw_ass_document is not None and not isinstance(raw_ass_document, Mapping):
-            raise ProviderError("invalid_document", "文档 ass_document 必须是对象")
+        if "ass_document" in payload:
+            raise ProviderError("invalid_document", "文档不再支持导入 ass_document 字段")
         raw_aeg_document = payload.get("aeg_document")
         if raw_aeg_document is not None and not isinstance(raw_aeg_document, Mapping):
             raise ProviderError("invalid_document", "文档 aeg_document 必须是对象")
-        if isinstance(raw_ass_document, Mapping) and isinstance(raw_aeg_document, Mapping):
-            raise ProviderError("invalid_document", "Aeg 首次导入不能同时写入旧 ass_document")
         raw_styles = payload.get("styles")
         if raw_styles is not None and not isinstance(raw_styles, str):
             raise ProviderError("invalid_document", "Document styles must be a string")
@@ -2745,7 +2746,7 @@ class LocalProvider:
         try:
             axis = normalize_axis(
                 payload.get("axis"),
-                allow_empty=isinstance(raw_ass_document, Mapping) or isinstance(raw_aeg_document, Mapping),
+                allow_empty=isinstance(raw_aeg_document, Mapping),
                 preserve_source_metadata=True,
                 preserve_row_order=(
                     isinstance(raw_aeg_document, Mapping)
@@ -2763,9 +2764,7 @@ class LocalProvider:
                     "invalid_document",
                     "aeg_document 导入行不能包含 ass_event_ids；Event 关联只保存在扩展中",
                 )
-            if isinstance(raw_ass_document, Mapping):
-                validate_ass_axis_event_references(axis["rows"], raw_ass_document)
-            elif not isinstance(raw_aeg_document, Mapping) and (axis.get("source_styles") or any(
+            if not isinstance(raw_aeg_document, Mapping) and (axis.get("source_styles") or any(
                 row.get("source_ass_event_id") or row.get("source_ass_style")
                 or row.get("ass_event_ids") or row.get("style")
                 for row in axis["rows"]
@@ -2783,8 +2782,6 @@ class LocalProvider:
                 projection = ass_document_projection(
                     axis["rows"], max_speakers=len(axis["rows"]), **projection_args
                 )
-            elif isinstance(raw_ass_document, Mapping):
-                projection = ass_document_projection(axis["rows"], **projection_args)
             else:
                 projection = axis_projection(axis["rows"], kind=axis["kind"], **projection_args)
         except AxisError as exc:
@@ -2796,9 +2793,7 @@ class LocalProvider:
         projection["version_source"] = version_source
         if axis.get("import_role") is not None:
             projection["import_role"] = axis["import_role"]
-        if isinstance(raw_ass_document, Mapping):
-            projection["ass_document"] = copy.deepcopy(dict(raw_ass_document))
-        elif isinstance(raw_aeg_document, Mapping):
+        if isinstance(raw_aeg_document, Mapping):
             aeg_styles = raw_styles if isinstance(raw_styles, str) else ""
             _validate_aeg_document_extension(
                 raw_aeg_document, projection.get("subtitles"), projection.get("tracks"), aeg_styles
@@ -2933,9 +2928,6 @@ class LocalProvider:
             raise ProviderError("invalid_document", "Document styles must be a string")
         if raw_styles is not None and len(raw_styles.encode("utf-8")) > _MAX_STYLES_BYTES:
             raise ProviderError("invalid_document", "Document styles sheet is too large")
-        raw_ass_document = value.get("ass_document")
-        if raw_ass_document is not None and not isinstance(raw_ass_document, Mapping):
-            raise ProviderError("invalid_document", "文档 ass_document 必须是对象")
         raw_aeg_document = value.get("aeg_document")
         if raw_aeg_document is not None:
             if not isinstance(raw_aeg_document, Mapping):
@@ -2989,7 +2981,6 @@ class LocalProvider:
                 track_meta=value.get("track_meta") if isinstance(value.get("track_meta"), Mapping) else None,
                 effects=list(raw_effects) if has_effects and raw_effects is not None else None,
                 styles=raw_styles,
-                ass_document=raw_ass_document if isinstance(raw_ass_document, Mapping) else None,
                 aeg_document=raw_aeg_document if isinstance(raw_aeg_document, Mapping) else None,
                 project_metadata=raw_project_metadata if isinstance(raw_project_metadata, Mapping) else None,
                 import_role=raw_import_role if isinstance(raw_import_role, str) else None,

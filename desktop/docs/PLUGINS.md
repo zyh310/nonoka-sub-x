@@ -124,6 +124,7 @@ window.nonoka.post("host.getInfo", {});
 - `media.list`：需要 `media.list` 权限，返回媒体 ID、标题、时长、画面尺寸和字幕状态，不返回本地路径。
 - `document.read`：需要 `document.read` 权限。参数 `{ mediaId }`，返回该媒体的字幕文档（`rev`、`subtitles`、`tracks`、`track_meta`、`styles` 等，即编辑器打开的那一份）。
 - `document.save`：需要 `document.write` 权限。参数 `{ mediaId, document }`，宿主只取 `rev`、`subtitles`、`tracks`、`track_meta`、`effects`、`title`、`styles` 七个字段写回，返回保存后的文档。**注意 `styles` 是这个视频的 ASS 样式表原文**：写回它等于改变字幕的长相（字体、字号、颜色、位置），上限 1 MiB。想只改字幕内容就把读到的那份原样带回去。
+  提交已停用的 `ass_document` 字段时，宿主会报错并保留当前修订。
 - `subtitle.ass` / `subtitle.srt`：需要 `document.read` 权限。参数 `{ mediaId, t0?, t1?, lang? }`，返回 `{ text, rev }`。字幕由宿主用编辑器那条拼装管线现拼，套的是该文档自己的样式表（`styles` 字段，没有则用本机默认模板），因此与编辑器导出的逐字相同；给了 `t0`/`t1` 就裁成区间并把时间轴平移到 0，`lang` 只对 SRT 有效（`both` / `zh` / `ja`）。
 - `subtitle.save`：需要 `subtitle.export` 权限。参数 `{ fileName, content }`，宿主弹保存对话框并落盘，返回最终路径；用户取消时返回空串。扩展名只接受 `.ass` 和 `.srt`，目录由对话框决定。
 - `subtitle.chooseFolder`：需要 `subtitle.export` 权限。宿主弹选择文件夹的对话框，把选中的文件夹记成这个插件的保存位置，返回 `{ path }`；用户取消时 `path` 为空串，原来的选择不变。

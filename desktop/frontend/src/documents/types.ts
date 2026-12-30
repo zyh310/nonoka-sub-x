@@ -2,7 +2,6 @@ import type {
   KaraokeUnit, SegmentAss, SegmentCover, SegmentPos, SegmentStyle, SubtitleEffectBinding, TrackSource,
   SubtitleImportRole,
 } from '../subtitles/types.ts';
-import type { SharedSubtitleDocument } from '../subtitles/sharedDocument.ts';
 
 export interface AegStoredEvent {
   id: string;
@@ -104,8 +103,6 @@ export interface EditDocument {
   nnk_k_source_segment_ids?: string[];
   /** Per-video shared [V4+ Styles] section. Aeg's runtime ASS view is transient. */
   styles?: string;
-  /** Legacy shared ASS source, read only while migrating to the Aeg extension. */
-  ass_document?: SharedSubtitleDocument;
   /** Aeg-specific ASS data; shared rows and styles remain authoritative above. */
   aeg_document?: AegStoredDocument;
   /** Native NNK ASS import source, stored as UTF-8 alongside the shared document. */
@@ -119,7 +116,7 @@ export interface EditDocument {
   result_conflict?: boolean;
   version_kind?: string;
   original_output_enabled?: boolean;
-  edit_baseline?: { ass_document?: SharedSubtitleDocument; [extension: string]: unknown };
+  edit_baseline?: Record<string, unknown>;
   /** correct_only：中文素材只纠错，subtitles 的 ja 是忠实转写、zh 是润色稿（成品字幕） */
   projection: { schema: 1; mode: "stable" | "final"; correct_only?: boolean };
   created_at?: string;

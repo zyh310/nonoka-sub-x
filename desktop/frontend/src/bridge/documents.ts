@@ -1,6 +1,5 @@
 import { Service as ProviderService } from "../../bindings/github.com/Ricori/nonoka-x/desktop/internal/provider/index.js";
 import type { AegStoredDocument, AssImportRef, EditDocument } from "../documents/types.ts";
-import type { SharedSubtitleDocument } from "../subtitles/sharedDocument.ts";
 import type { TaskAxis, TaskProjectionPolicy } from "../providers/types.ts";
 
 export interface Peaks {
@@ -156,7 +155,6 @@ export const documents = {
   async importAxis(input: {
     videoID: string; axis: TaskAxis; title: string; sourcePath: string;
     fingerprint?: string; duration?: number;
-    assDocument?: SharedSubtitleDocument;
     aegDocument?: AegStoredDocument;
     styles?: string;
     preserveUserState?: boolean;
@@ -171,7 +169,6 @@ export const documents = {
       source_path: input.sourcePath,
       fingerprint: input.fingerprint ?? "",
       duration: input.duration ?? 0,
-      ass_document: input.assDocument as unknown as Record<string, unknown> | undefined,
       aeg_document: input.aegDocument as unknown as Record<string, unknown> | undefined,
       ...(input.styles === undefined ? {} : { styles: input.styles }),
       ...(input.preserveUserState === undefined ? {} : { preserve_user_state: input.preserveUserState }),

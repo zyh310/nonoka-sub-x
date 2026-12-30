@@ -37,6 +37,26 @@ function editDocument(prepared) {
   };
 }
 
+test("Aeg rebuilds old row references before saving and reopening shared rows", () => {
+  for (const sourceAss of [undefined, "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"]) {
+    const edit = editDocument({
+      rows: [{ id: "shared-caption", t0: 1, t1: 2, ja: "", zh: "保留译文", ass_event_ids: { ja: "event-0", zh: "event-1" } }],
+      styles: "",
+    });
+    if (sourceAss !== undefined)
+      edit.ass_import = { file: "source.ass", encoding: "utf-8", bom: false, passthrough: [] };
+    const { document } = buildAegSharedDocument(edit, sourceAss);
+    const saved = {
+      ...edit,
+      subtitles: edit.subtitles.map(serializeAegSharedSegment),
+      aeg_document: saveAegDocumentExtension(document, edit),
+    };
+    const reopened = buildAegSharedDocument(JSON.parse(JSON.stringify(saved)), sourceAss).document;
+    assert.deepEqual(reopened.events.map(event => event.text), ["保留译文"]);
+    assert.deepEqual(saved.aeg_document.events.map(event => [event.segment_id, event.side]), [["shared-caption", "zh"]]);
+  }
+});
+
 test("workbench complete import keeps the identified bilingual pair with karaoke and template Events", async t => {
   const server = await createFrontendSsrServer(t, { root: fileURLToPath(new URL("..", import.meta.url)) });
   const { readAxisSource } = await server.ssrLoadModule("/src/components/AssImportDialog.tsx");

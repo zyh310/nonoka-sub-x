@@ -380,15 +380,6 @@ class LocalProviderTests(ProviderFixture):
         self.assertEqual(conflict.exception.code, "invalid_document")
         self.assertFalse((provider.documents.directory(conflicting_id) / "document.json").exists())
 
-        legacy_id = "loc_nnk_ass_import"
-        old_ass = {"schema": 1, "events": [], "eventOrder": [], "nodes": [], "styles": []}
-        legacy = provider.import_axis({
-            "video_id": legacy_id,
-            "axis": {"kind": "zh", "rows": [{"t0": 1, "t1": 2, "ja": "", "zh": "旧路"}]},
-            "title": "NNK ASS compatibility", "ass_document": old_ass,
-        })
-        self.assertEqual(legacy["ass_document"], old_ass)
-        self.assertNotIn("aeg_document", legacy)
         provider.shutdown()
 
     def test_aeg_direct_ass_import_preserves_an_empty_event_style_through_document_save(self) -> None:
@@ -784,11 +775,9 @@ class LocalProviderTests(ProviderFixture):
             "track_meta": {"name": "Default", "zh": {"style": "DraftStyle"}},
             "effects": [{"track_id": "draft-track", "kind": "preserved", "vendor_data": "opaque"}],
             "styles": "[V4+ Styles]\nStyle: DraftStyle,Arial\n",
-            "ass_document": {
-                "schema": 1,
-                "styles": [{"id": "draft-style", "fields": {"name": "DraftStyle"}}],
-                "events": [{"id": "draft-event", "kind": "Dialogue", "fields": {"Layer": 0}, "text": "draft"}],
-                "eventOrder": ["draft-event"],
+            "aeg_document": {
+                "schema": 1, "body_format": "ass",
+                "events": [{"id": "draft-event", "kind": "Comment", "format": ["Text"], "fields": {}, "text": "draft"}],
                 "nodes": [{"kind": "event", "eventId": "draft-event"}],
                 "unknown_sections": [{"name": "Future Section", "content": "keep"}],
             },
@@ -871,6 +860,14 @@ class LocalProviderTests(ProviderFixture):
             "nodes": [{"kind": "style", "name": "origin"},
                       {"kind": "event", "eventId": "event-zh"}],
         }
+        path = provider.documents.directory("loc_aeg_shared") / "document.json"
+        before = path.read_bytes()
+        current = provider.document("loc_aeg_shared")
+        backup = provider.read_document_backup("loc_aeg_shared", {"backup_id": "original", "expected_rev": current["rev"]})
+        for readback in (current, backup):
+            self.assertNotIn("ass_document", readback)
+            self.assertNotIn("ass_document", readback.get("edit_baseline", {}))
+        self.assertEqual(path.read_bytes(), before)
         saved = provider.save_document("loc_aeg_shared", {
             "rev": document["rev"],
             "subtitles": document["subtitles"],
@@ -905,9 +902,29 @@ class LocalProviderTests(ProviderFixture):
             (provider.documents.directory("loc_aeg_shared") / "document.json").read_text(encoding="utf-8")
         )
         self.assertEqual(disk_document["rev"], reopened["rev"])
+        self.assertEqual(disk_document["ass_document"], document["ass_document"])
         provider.shutdown()
 
-    def test_invalid_aeg_extension_is_rejected_before_replacing_a_legacy_document(self) -> None:
+    def test_restoring_backup_keeps_retired_ass_data_in_historical_files(self) -> None:
+        provider = self.provider()
+        video_id = "loc_retired_ass_backup"
+        legacy = {"schema": 1, "events": [], "eventOrder": [], "nodes": [], "styles": []}
+        initial = provider.documents.create(video_id, {"schema": 1, "subtitles": [], "ass_document": legacy})
+        directory = provider.documents.directory(video_id)
+        original = (directory / "original.json").read_bytes()
+        current = provider.save_document(video_id, {"rev": initial["rev"], "subtitles": [], "title": "当前稿"})
+        draft = provider.read_document_backup(video_id, {"backup_id": "original", "expected_rev": current["rev"]})
+        saved = provider.save_document(video_id, {**draft, "title": "恢复稿"})
+
+        self.assertEqual(saved["rev"], current["rev"] + 1)
+        self.assertEqual(saved["title"], "恢复稿")
+        self.assertEqual((directory / "original.json").read_bytes(), original)
+        previous = json.loads((directory / "history" / f'{current["rev"]:08d}.json').read_bytes())
+        self.assertEqual(previous["ass_document"], legacy)
+        self.assertEqual(previous["edit_baseline"]["ass_document"], legacy)
+        self.assertNotIn("ass_document", provider.documents.read(video_id)["edit_baseline"])
+
+    def test_invalid_aeg_extension_is_rejected_before_writing(self) -> None:
         provider = self.provider()
         original = provider.documents.create("loc_invalid_aeg", {
             "schema": 1,
@@ -915,8 +932,6 @@ class LocalProviderTests(ProviderFixture):
             "tracks": [],
             "track_meta": {"name": "default", "ja": {"hidden": False, "style": None},
                            "zh": {"hidden": False, "style": None}},
-            "ass_document": {"schema": 1, "events": [], "eventOrder": [], "nodes": [], "styles": [],
-                             "legacy_payload": "must remain"},
         })
 
         default_styles = "[V4+ Styles]\nFormat: Name, Fontname\nStyle: Main,Arial\n"
@@ -954,7 +969,7 @@ class LocalProviderTests(ProviderFixture):
                 self.assertEqual(raised.exception.code, "invalid_document")
                 reopened = provider.document("loc_invalid_aeg")
                 self.assertEqual(reopened["rev"], original["rev"])
-                self.assertEqual(reopened["ass_document"], original["ass_document"])
+                self.assertEqual(reopened["subtitles"], original["subtitles"])
                 self.assertNotIn("aeg_document", reopened)
         provider.shutdown()
 
@@ -971,19 +986,15 @@ class LocalProviderTests(ProviderFixture):
             {"t0": 5.0, "t1": 6.25, "text": "青"},
             {"t0": 6.25, "t1": 8.0, "text": "い空"},
         ]
-        ass_document = {
-            "schema": 1,
-            "styles": [],
+        aeg_document = {
+            "schema": 1, "body_format": "ass",
             "events": [
-                {"id": "nnk-ja", "kind": "Dialogue", "text": original_text, "vendor_field": "keep-nnk-original"},
-                {"id": "nnk-zh", "kind": "Dialogue", "text": translation_text, "vendor_field": "keep-nnk-translation"},
-                {"id": "aeg-ja", "kind": "Dialogue", "text": original_text, "vendor_field": "keep-aeg-original"},
-                {"id": "aeg-zh", "kind": "Dialogue", "text": translation_text, "vendor_field": "keep-aeg-translation"},
+                {"id": "aeg-ja", "kind": "Dialogue", "segment_id": "aeg-line", "side": "ja",
+                 "format": ["Start", "End", "Text"], "fields": {}, "vendor_field": "keep-aeg-original"},
+                {"id": "aeg-zh", "kind": "Dialogue", "segment_id": "aeg-line", "side": "zh",
+                 "format": ["Start", "End", "Text"], "fields": {}, "vendor_field": "keep-aeg-translation"},
             ],
-            "eventOrder": ["nnk-ja", "nnk-zh", "aeg-ja", "aeg-zh"],
             "nodes": [
-                {"kind": "event", "eventId": "nnk-ja"},
-                {"kind": "event", "eventId": "nnk-zh"},
                 {"kind": "event", "eventId": "aeg-ja"},
                 {"kind": "event", "eventId": "aeg-zh"},
             ],
@@ -994,17 +1005,17 @@ class LocalProviderTests(ProviderFixture):
             "subtitles": [
                 {
                     "id": "nnk-line", "t0": 1, "t1": 4, "ja": "青い空", "zh": "蓝天",
-                    "k": nnk_k, "ass_event_ids": {"ja": "nnk-ja", "zh": "nnk-zh"},
+                    "k": nnk_k,
                 },
                 {
-                    "id": "aeg-line", "t0": 5, "t1": 8, "ja": "青い空", "zh": "蓝天",
-                    "k": aeg_row_nnk_k, "ass_event_ids": {"ja": "aeg-ja", "zh": "aeg-zh"},
+                    "id": "aeg-line", "t0": 5, "t1": 8, "ja": original_text, "zh": translation_text,
+                    "k": aeg_row_nnk_k,
                 },
             ],
             "tracks": [],
             "track_meta": {"name": "默认轨", "ja": {"style": "JP"}, "zh": {"style": "CN"}},
             "effects": [],
-            "ass_document": ass_document,
+            "aeg_document": aeg_document,
         })
 
         draft = provider.document(video_id)
@@ -1015,26 +1026,18 @@ class LocalProviderTests(ProviderFixture):
             {"t0": 2.0, "t1": 4.0, "text": "い空"},
         ]
         draft["subtitles"][0]["k"] = updated_nnk_k
-        draft["ass_document"]["events"][2]["text"] = updated_original_text
-        draft["ass_document"]["events"][3]["text"] = updated_translation_text
+        draft["subtitles"][1].update(ja=updated_original_text, zh=updated_translation_text)
         saved = provider.save_document(video_id, draft)
         disk_readback = self.provider().document(video_id)
 
         self.assertEqual(saved["subtitles"][0]["k"], updated_nnk_k)
         self.assertEqual(disk_readback["subtitles"][0]["k"], updated_nnk_k)
         self.assertEqual(disk_readback["subtitles"][1]["k"], aeg_row_nnk_k)
-        reopened_events = {event["id"]: event for event in disk_readback["ass_document"]["events"]}
-        self.assertEqual(reopened_events["nnk-ja"]["text"], original_text)
-        self.assertEqual(reopened_events["nnk-zh"]["text"], translation_text)
-        self.assertEqual(reopened_events["aeg-ja"]["text"], updated_original_text)
-        self.assertEqual(reopened_events["aeg-zh"]["text"], updated_translation_text)
-        self.assertEqual(reopened_events["nnk-ja"]["vendor_field"], "keep-nnk-original")
-        self.assertEqual(reopened_events["nnk-zh"]["vendor_field"], "keep-nnk-translation")
-        self.assertEqual(reopened_events["aeg-ja"]["vendor_field"], "keep-aeg-original")
-        self.assertEqual(reopened_events["aeg-zh"]["vendor_field"], "keep-aeg-translation")
-        self.assertEqual(disk_readback["ass_document"]["vendor_document_field"], {"preserve": True})
-        for event in reopened_events.values():
-            self.assertNotIn("k", event)
+        self.assertEqual(disk_readback["subtitles"][0]["ja"], "青い空")
+        self.assertEqual(disk_readback["subtitles"][0]["zh"], "蓝天")
+        self.assertEqual(disk_readback["subtitles"][1]["ja"], updated_original_text)
+        self.assertEqual(disk_readback["subtitles"][1]["zh"], updated_translation_text)
+        self.assertEqual(disk_readback["aeg_document"], aeg_document)
 
     def test_failure_has_stable_error_code(self) -> None:
         provider = self.provider()

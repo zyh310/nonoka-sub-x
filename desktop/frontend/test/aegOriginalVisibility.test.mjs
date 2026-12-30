@@ -6,6 +6,7 @@ import {
   aegVisibleSubtitleDocument,
 } from "../src/subtitles/aegOriginalVisibility.ts";
 import { importAssDocument, removeAssEvents, writeLinkedTranslationText } from "../src/subtitles/sharedDocument.ts";
+import { buildAegSharedDocument, prepareAegDirectAssImport } from "../src/aeg-editor/aegDocumentFormat.ts";
 import { aegSourceReferenceForEvent } from "../src/aeg-editor/aegSourceReference.ts";
 import { buildAssWithReport } from "../src/aeg-editor/lib/assBuild.ts";
 import { buildAegSrt, openAegExportMenu } from "../src/aeg-editor/lib/export.ts";
@@ -140,8 +141,11 @@ test("显示开关变化不写入 NNK 的逐轨字段，ASS 扩展可经过保�
   assert.equal(project.track_meta.ja.hidden, true, "Aeg 规则不修改 NNK 原文轨眼睛");
   assert.equal(project.track_meta.zh.hidden, false);
   assert.ok(visible.events.some(event => event.id === original.id) === false);
-  const saved = JSON.parse(JSON.stringify({ ...project, ass_document: document }));
-  const reopened = saved.ass_document;
+  const prepared = prepareAegDirectAssImport(document, [], true);
+  const saved = JSON.parse(JSON.stringify({
+    ...project, subtitles: prepared.rows, tracks: [], styles: prepared.styles, aeg_document: prepared.aegDocument,
+  }));
+  const reopened = buildAegSharedDocument(saved).document;
   assert.equal(reopened.aeg_show_original, false, "保存关闭重开保留 Aeg 稿件显隐扩展");
   assert.equal(reopened.events.length, document.events.length, "隐藏状态没有被保存成删行");
 });

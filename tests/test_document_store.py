@@ -54,34 +54,6 @@ def test_restoring_oldest_backup_keeps_its_ass_source_after_history_rolls(tmp_pa
 
 
 
-def test_saving_aeg_extension_replaces_the_legacy_ass_payload(tmp_path: Path) -> None:
-    store = DocumentStore(tmp_path)
-    store.create("loc_fixture", {
-        "schema": 1,
-        "subtitles": [{"id": "row-1", "t0": 1.0, "t1": 2.0, "ja": "", "zh": "hello"}],
-        "tracks": [],
-        "track_meta": {},
-        "ass_document": {"schema": 1, "events": [], "eventOrder": [], "nodes": [], "styles": []},
-    })
-    aeg_document = {
-        "schema": 1,
-        "body_format": "ass",
-        "events": [{"id": "event-1", "kind": "Dialogue", "segment_id": "row-1", "side": "zh"}],
-        "nodes": [{"kind": "event", "eventId": "event-1"}],
-    }
-
-    saved = store.save("loc_fixture", expected_rev=0, subtitles=[{
-        "id": "row-1", "t0": 1.0, "t1": 2.0, "ja": "", "zh": r"hel{\b1}lo{\b0}",
-    }], aeg_document=aeg_document)
-
-    assert saved["aeg_document"] == aeg_document
-    assert "ass_document" not in saved
-    assert store.read("loc_fixture")["aeg_document"] == aeg_document
-
-
-
-
-
 def test_mapped_empty_style_follows_row_and_side_but_not_backup_replacement(tmp_path: Path) -> None:
     store = DocumentStore(tmp_path)
     extension = {"schema": 1, "body_format": "ass", "nodes": [],

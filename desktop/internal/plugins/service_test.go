@@ -666,7 +666,6 @@ func TestSaveDocumentKeepsOnlyWritableFields(t *testing.T) {
 		"effects":                 []any{map[string]any{"id": "fade", "templateId": "fade", "target": map[string]any{"scope": "all"}}},
 		"styles":                  "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Local,Arial,48",
 		"original_output_enabled": true,
-		"ass_document":            map[string]any{"schema": float64(1), "events": []any{}, "eventOrder": []any{}, "nodes": []any{}, "styles": []any{}},
 		"project_metadata":        map[string]any{"future_positioning": map[string]any{"schema": float64(7), "opaque": []any{"keep"}}},
 		"effect_ownership":        "aeg",
 	})
@@ -685,9 +684,6 @@ func TestSaveDocumentKeepsOnlyWritableFields(t *testing.T) {
 	}
 	if len(documents.saved["effects"].([]any)) != 1 {
 		t.Fatalf("effect bindings should survive a plugin round trip: %#v", documents.saved)
-	}
-	if _, present := documents.saved["ass_document"]; !present {
-		t.Fatalf("共享 ASS 数据应在插件往返后保留：%#v", documents.saved)
 	}
 	if metadata, ok := documents.saved["project_metadata"].(map[string]any); !ok || metadata["future_positioning"] == nil {
 		t.Fatalf("未知工程元数据应在插件往返后保留：%#v", documents.saved["project_metadata"])
@@ -718,6 +714,19 @@ func TestSaveDocumentKeepsOnlyWritableFields(t *testing.T) {
 	if ids, ok := documents.saved["nnk_k_source_segment_ids"].([]any); !ok || len(ids) != 1 || ids[0] != "manual-seg" {
 		t.Fatalf("旧插件保存不应抹除手动 K 来源：%#v", documents.saved)
 	}
+	t.Run("retired ASS field is rejected before provider save", func(t *testing.T) {
+		for _, legacy := range []any{nil, map[string]any{
+			"schema": float64(1), "events": []any{}, "eventOrder": []any{}, "nodes": []any{}, "styles": []any{},
+		}} {
+			documents.saved = nil
+			_, err := service.SaveDocument("dev.nonoka.hello", "media-1", map[string]any{
+				"rev": float64(7), "subtitles": []any{}, "ass_document": legacy,
+			})
+			if err == nil || !strings.Contains(err.Error(), "ass_document") || documents.saved != nil {
+				t.Errorf("expected an explicit ASS field error before provider save for %v, got %v (save called: %t)", legacy, err, documents.saved != nil)
+			}
+		}
+	})
 	for _, broken := range []map[string]any{
 		{"subtitles": []any{}},
 		{"rev": float64(7), "subtitles": []any{map[string]any{"t0": float64(2), "t1": float64(1)}}},

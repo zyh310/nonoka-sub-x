@@ -32,7 +32,7 @@ function content(base: EditDocument, state?: DocumentState) {
   const rows = state
     ? [state.segs, state.tracks, state.trackMeta, state.effects, state.title, state.assDocument]
     : [base.subtitles, base.tracks, base.track_meta, base.effects, base.title,
-      base.styles, base.aeg_document, base.ass_document];
+      base.styles, base.aeg_document];
   return JSON.stringify([rows, base.version_source, base.projection, base.edit_baseline,
     base.nnk_k_source_segment_ids, base.project_metadata, base.import_role, base.original_output_enabled,
     base.ass_import],
@@ -72,15 +72,14 @@ function savePayload(): EditDocument {
   if (!base) throw new Error("Aeg 文档尚未加载");
   const state = docStore.get();
   if (!state.assDocument) throw new Error("Aeg ASS 工作视图尚未加载");
-  const { ass_document: _legacyAssDocument, ...sharedBase } = base;
   const aegDocument = saveAegDocumentExtension(state.assDocument, {
-    ...sharedBase,
+    ...base,
     subtitles: state.segs,
     tracks: state.tracks,
     track_meta: state.trackMeta ?? base.track_meta,
   });
   return {
-    ...sharedBase,
+    ...base,
     rev: state.rev,
     title: state.title,
     subtitles: state.segs.map(serializeAegSharedSegment),

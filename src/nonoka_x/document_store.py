@@ -1131,7 +1131,6 @@ class DocumentStore:
         track_meta: Mapping[str, Any] | None = None,
         effects: list[dict[str, Any]] | None = None,
         styles: str | None = None,
-        ass_document: Mapping[str, Any] | None = None,
         aeg_document: Mapping[str, Any] | None = None,
         project_metadata: Mapping[str, Any] | None = None,
         import_role: str | None = None,
@@ -1161,8 +1160,7 @@ class DocumentStore:
                         updated[key] = copy.deepcopy(backup_draft[key])
                     else:
                         updated.pop(key, None)
-                for key in ("project_metadata", "import_role", "original_output_enabled",
-                            "ass_document", "aeg_document"):
+                for key in ("project_metadata", "import_role", "original_output_enabled", "aeg_document"):
                     updated.pop(key, None)
             updated["subtitles"] = copy.deepcopy(subtitles)
             if tracks is not None:
@@ -1173,16 +1171,12 @@ class DocumentStore:
                 updated["effects"] = copy.deepcopy(effects)
             if styles is not None:
                 updated["styles"] = styles
-            # 保留旧开发文档的完整 ASS 字段，直到 Aeg 首次按新合同保存。
-            if ass_document is not None:
-                updated["ass_document"] = copy.deepcopy(dict(ass_document))
             if aeg_document is not None:
                 # 新合同把共有正文留在字幕行，Aeg 独有 Event 元数据放在同一根对象下。
                 if (not aeg_styles_authoritative and backup_draft is None
                         and aeg_document == current.get("aeg_document")):
                     _preserve_mapped_empty_styles(current, updated)
                 updated["aeg_document"] = copy.deepcopy(dict(aeg_document))
-                updated.pop("ass_document", None)
             if project_metadata is not None:
                 updated["project_metadata"] = copy.deepcopy(dict(project_metadata))
             if import_role is not None:

@@ -548,19 +548,15 @@ class ProviderAxisTests(unittest.TestCase):
         # would silently re-seat the next run on this video.
         self.assertIsNone(self.provider.document_axis("loc_1")["axis"])
 
-    def test_import_rejects_axis_event_references_outside_the_source_ass(self) -> None:
-        with self.assertRaisesRegex(ProviderError, "unknown ASS Event"):
+    def test_import_rejects_retired_ass_document_before_writing(self) -> None:
+        with self.assertRaisesRegex(ProviderError, "ass_document") as raised:
             self.provider.import_axis({
                 "video_id": "loc_1",
-                "axis": {"kind": "zh", "rows": [{
-                    **row(0, 1, zh="字幕"),
-                    "ass_event_ids": {"zh": "not-in-source"},
-                    "style": {"zh": "Main"},
-                }]},
-                "ass_document": {"events": [{
-                    "id": "source-event", "kind": "Dialogue", "fields": {"style": "Main"}, "text": "字幕",
-                }]},
+                "axis": {"kind": "zh", "rows": [row(0, 1, zh="字幕")]},
+                "ass_document": {"schema": 1, "events": [], "eventOrder": [], "nodes": [], "styles": []},
             })
+        self.assertEqual(raised.exception.code, "invalid_document")
+        self.assertFalse((self.provider.documents.directory("loc_1") / "document.json").exists())
 
     def test_rejected_aeg_task_start_leaves_an_existing_draft_unchanged(self) -> None:
         video_id = "loc_aeg_task_failure"
@@ -777,19 +773,17 @@ class ProviderAxisTests(unittest.TestCase):
     def test_complete_ass_with_only_generated_dialogues_imports_without_source_rows(self) -> None:
         incoming_ass = {
             "schema": 1,
-            "script_info": {"title": "Generated only"},
-            "styles": [],
+            "body_format": "ass",
             "events": [
-                {"id": "fx-0", "kind": "Dialogue", "fields": {
+                {"id": "fx-0", "kind": "Dialogue", "format": ["Start", "End", "Style", "Effect", "VendorFlag", "Text"], "fields": {
                     "start": "0:00:00.50", "end": "0:00:01.40", "style": "Default",
                     "effect": "fx", "vendorflag": "keep-generated",
                 }, "text": r"{\an5}生成行, 原始 Text"},
-                {"id": "comment-0", "kind": "Comment", "fields": {
+                {"id": "comment-0", "kind": "Comment", "format": ["Start", "End", "Style", "Effect", "VendorFlag", "Text"], "fields": {
                     "start": "0:00:00.25", "end": "0:00:01.60", "style": "Template",
                     "effect": "", "vendorflag": "keep-comment",
                 }, "text": "Template source"},
             ],
-            "eventOrder": ["fx-0", "comment-0"],
             "nodes": [
                 {"kind": "event", "eventId": "fx-0"},
                 {"kind": "event", "eventId": "comment-0"},
@@ -801,14 +795,12 @@ class ProviderAxisTests(unittest.TestCase):
             "video_id": "loc_fx_only",
             "title": "Generated only",
             "axis": {"kind": "empty", "filename": "generated.ass", "rows": []},
-            "ass_document": incoming_ass,
+            "aeg_document": incoming_ass,
         })
 
         self.assertEqual(imported["subtitles"], [])
-        self.assertEqual(imported["ass_document"], incoming_ass)
-        self.assertEqual(imported["ass_document"]["eventOrder"], ["fx-0", "comment-0"])
-        self.assertEqual(imported["ass_document"]["events"][0]["text"], r"{\an5}生成行, 原始 Text")
-        self.assertEqual(imported["ass_document"]["events"][0]["fields"]["vendorflag"], "keep-generated")
+        self.assertEqual(imported["aeg_document"], incoming_ass)
+        self.assertEqual(self.provider.document("loc_fx_only")["aeg_document"], incoming_ass)
 
     def test_projection_lands_on_a_recorded_axis(self) -> None:
         self.provider.set_document_axis("loc_1", {"axis": {"kind": "empty", "rows": [row(0, 1), row(1, 2)]}})
